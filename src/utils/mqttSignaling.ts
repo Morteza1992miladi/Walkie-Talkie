@@ -2,6 +2,7 @@ const MQTT_BROKERS = [
   'wss://broker.emqx.io:8084/mqtt',
   'wss://broker.hivemq.com:8884/mqtt',
   'wss://test.mosquitto.org:8081/mqtt',
+  'wss://mqtt.eclipseprojects.io/mqtt',
 ];
 
 function encodeVarInt(value: number): number[] {
@@ -184,7 +185,7 @@ export class ServerlessMqttSignaling {
         }
         this.tryBroker(index + 1);
       }
-    }, 4500);
+    }, 3500);
 
     ws.onopen = () => {
       if (this.closed) {

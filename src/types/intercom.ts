@@ -154,3 +154,13 @@ export interface NetworkInfo {
   port: number;
   addresses: Array<{ name: string; address: string }>;
 }
+
+export interface CallCameraInfo {
+  width: number;
+  height: number;
+  zoom: number;
+  label: string;
+  activeDeviceId: string;
+  rearCameras: Array<{ deviceId: string; label: string }>;
+}
+

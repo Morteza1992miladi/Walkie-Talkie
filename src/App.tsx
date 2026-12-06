@@ -468,6 +468,7 @@ export default function App() {
                 localVideoStream={intercom.localVideoStream}
                 remoteVideoStreams={intercom.remoteVideoStreams}
                 remoteVideoFrames={intercom.remoteVideoFrames}
+                callCameraInfo={intercom.callCameraInfo}
                 onToggleVideoCall={intercom.toggleVideoCall}
                 onFlipCallCamera={intercom.flipCallCamera}
                 onToggleOpenMic={() =>
@@ -480,6 +481,10 @@ export default function App() {
                 }}
                 onStartTalking={intercom.startTalking}
                 onStopTalking={intercom.stopTalking}
+                messages={intercom.messages}
+                onSendText={async (text) => {
+                  await intercom.sendMessage({ kind: 'text', text });
+                }}
                 onSendStatus={async (statusCode, label) => {
                   await intercom.sendMessage({ kind: 'status', statusCode, text: label });
                 }}
@@ -494,6 +499,7 @@ export default function App() {
                 }}
                 onLockScreen={() => setScreenLocked(true)}
                 radarPeers={intercom.radarPeers}
+                onRescanRadar={intercom.rescanRadar}
                 trustedContacts={intercom.trustedContacts}
                 onConnectTrusted={intercom.connectTrustedContact}
                 onRemoveTrusted={intercom.removeTrustedContact}

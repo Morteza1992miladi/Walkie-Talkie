@@ -82,22 +82,40 @@ jobs:
           import android.content.Intent;
           import android.content.pm.PackageManager;
           import android.content.pm.ServiceInfo;
+          import android.net.ConnectivityManager;
+          import android.net.DhcpInfo;
+          import android.net.LinkAddress;
+          import android.net.LinkProperties;
+          import android.net.Network;
+          import android.net.RouteInfo;
           import android.net.wifi.WifiManager;
           import android.os.Build;
           import android.os.IBinder;
           import android.os.PowerManager;
           import androidx.core.app.NotificationCompat;
           import androidx.core.content.ContextCompat;
+          import java.io.BufferedReader;
+          import java.io.BufferedWriter;
+          import java.io.InputStreamReader;
+          import java.io.OutputStreamWriter;
           import java.net.DatagramPacket;
           import java.net.DatagramSocket;
+          import java.net.Inet4Address;
           import java.net.InetAddress;
           import java.net.InetSocketAddress;
+          import java.net.InterfaceAddress;
           import java.net.NetworkInterface;
+          import java.net.ServerSocket;
+          import java.net.Socket;
           import java.nio.charset.StandardCharsets;
           import java.util.Collections;
           import java.util.Enumeration;
           import java.util.HashSet;
           import java.util.Set;
+          import java.util.concurrent.ConcurrentHashMap;
+          import java.util.concurrent.CopyOnWriteArrayList;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
           import org.json.JSONObject;
 
           public class KeepAliveService extends Service {
@@ -105,7 +123,10 @@ jobs:
             public static volatile boolean isCallConnected = false;
             public static volatile boolean userStoppedExplicitly = false;
             public static final int LAN_UDP_PORT = 45678;
+            public static final int LAN_TCP_PORT = 45679;
             public static final Set<String> knownLanPeerIps = Collections.synchronizedSet(new HashSet<>());
+            private static volatile KeepAliveService instance = null;
+
             private static final String CHANNEL_ID = "wavelink_bg";
             private static final String RING_CHANNEL_ID = "wavelink_ring";
             public static final String ACTION_STOP = "com.wavelink.intercom.ACTION_STOP";
@@ -113,9 +134,32 @@ jobs:
             private PowerManager.WakeLock wakeLock;
             private WifiManager.WifiLock wifiLock;
             private WifiManager.MulticastLock multicastLock;
+
             private volatile boolean udpRunning = false;
             private Thread udpThread;
             private DatagramSocket udpSocket;
+
+            private volatile boolean tcpRunning = false;
+            private ServerSocket tcpServerSocket;
+            private Thread tcpAcceptThread;
+            private Thread tcpConnectThread;
+            private final CopyOnWriteArrayList<TcpPeerConn> tcpConns = new CopyOnWriteArrayList<>();
+            private final ConcurrentHashMap<String, Boolean> activeRemoteIps = new ConcurrentHashMap<>();
+            private final ExecutorService lanSendExecutor = Executors.newSingleThreadExecutor();
+            private final ExecutorService lanScanExecutor = Executors.newFixedThreadPool(16);
+            private volatile long lastSubnetScanMs = 0L;
+
+            private static class TcpPeerConn {
+              final Socket socket;
+              final BufferedWriter writer;
+              final String remoteIp;
+
+              TcpPeerConn(Socket s, BufferedWriter w, String ip) {
+                this.socket = s;
+                this.writer = w;
+                this.remoteIp = ip;
+              }
+            }
 
             public static Set<String> getLocalIpv4Set() {
               Set<String> locals = new HashSet<>();
@@ -127,7 +171,7 @@ jobs:
                     Enumeration<InetAddress> addrs = nif.getInetAddresses();
                     while (addrs.hasMoreElements()) {
                       InetAddress a = addrs.nextElement();
-                      if (a != null && a.getHostAddress() != null && !a.getHostAddress().contains(":")) {
+                      if (a instanceof Inet4Address && a.getHostAddress() != null) {
                         locals.add(a.getHostAddress());
                       }
                     }
@@ -135,6 +179,93 @@ jobs:
                 }
               } catch (Exception ignored) {}
               return locals;
+            }
+
+            private static boolean isPrivateIpv4(String ip) {
+              if (ip == null) return false;
+              if (ip.startsWith("192.168.") || ip.startsWith("10.")) return true;
+              if (ip.startsWith("172.")) {
+                try {
+                  int second = Integer.parseInt(ip.split("\\\\.")[1]);
+                  return second >= 16 && second <= 31;
+                } catch (Exception ignored) {}
+              }
+              return false;
+            }
+
+            private Set<String> getGatewayAndSubnetTargets() {
+              Set<String> targets = new HashSet<>();
+              try {
+                WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                if (wm != null) {
+                  DhcpInfo dhcp = wm.getDhcpInfo();
+                  if (dhcp != null && dhcp.gateway != 0) {
+                    int g = dhcp.gateway;
+                    String gwIp = (g & 0xff) + "." + ((g >> 8) & 0xff) + "." + ((g >> 16) & 0xff) + "." + ((g >> 24) & 0xff);
+                    if (!"0.0.0.0".equals(gwIp)) targets.add(gwIp);
+                  }
+                }
+              } catch (Exception ignored) {}
+
+              try {
+                ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) {
+                  for (Network net : cm.getAllNetworks()) {
+                    LinkProperties lp = cm.getLinkProperties(net);
+                    if (lp == null) continue;
+                    String ifName = lp.getInterfaceName();
+                    if (ifName != null && (ifName.startsWith("rmnet") || ifName.startsWith("ccmni") || ifName.startsWith("tun"))) {
+                      continue;
+                    }
+                    for (RouteInfo r : lp.getRoutes()) {
+                      InetAddress gw = r.getGateway();
+                      if (gw instanceof Inet4Address && gw.getHostAddress() != null) {
+                        String gip = gw.getHostAddress();
+                        if (!"0.0.0.0".equals(gip) && isPrivateIpv4(gip)) targets.add(gip);
+                      }
+                    }
+                    for (LinkAddress la : lp.getLinkAddresses()) {
+                      InetAddress a = la.getAddress();
+                      if (a instanceof Inet4Address && a.getHostAddress() != null && isPrivateIpv4(a.getHostAddress())) {
+                        String ip = a.getHostAddress();
+                        int dot = ip.lastIndexOf('.');
+                        if (dot > 0) targets.add(ip.substring(0, dot) + ".1");
+                      }
+                    }
+                  }
+                }
+              } catch (Exception ignored) {}
+
+              targets.add("192.168.43.1");
+              targets.add("192.168.137.1");
+              targets.add("192.168.49.1");
+
+              try {
+                Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+                if (ifaces != null) {
+                  while (ifaces.hasMoreElements()) {
+                    NetworkInterface nif = ifaces.nextElement();
+                    if (nif.isLoopback() || !nif.isUp()) continue;
+                    String name = nif.getName() != null ? nif.getName() : "";
+                    if (name.startsWith("rmnet") || name.startsWith("ccmni") || name.startsWith("dummy")) continue;
+                    Enumeration<InetAddress> addrs = nif.getInetAddresses();
+                    while (addrs.hasMoreElements()) {
+                      InetAddress a = addrs.nextElement();
+                      if (a instanceof Inet4Address && a.getHostAddress() != null && isPrivateIpv4(a.getHostAddress())) {
+                        String ip = a.getHostAddress();
+                        int dot = ip.lastIndexOf('.');
+                        if (dot > 0) targets.add(ip.substring(0, dot) + ".1");
+                      }
+                    }
+                  }
+                }
+              } catch (Exception ignored) {}
+
+              synchronized (knownLanPeerIps) {
+                targets.addAll(knownLanPeerIps);
+              }
+              targets.removeAll(getLocalIpv4Set());
+              return targets;
             }
 
             public static void ensureNotificationChannels(Context ctx) {
@@ -171,6 +302,23 @@ jobs:
               if (nm != null) nm.notify(202, notif);
             }
 
+            public static void sendToLan(final String rawJson, final boolean activeSweep) {
+              KeepAliveService svc = instance;
+              if (svc != null) {
+                svc.dispatchLanInternal(rawJson, activeSweep);
+              }
+            }
+
+            public static int getConnectedTcpPeerCount() {
+              KeepAliveService svc = instance;
+              return svc != null ? svc.tcpConns.size() : 0;
+            }
+
+            public static Set<String> getDiscoveredGatewaysSnapshot() {
+              KeepAliveService svc = instance;
+              return svc != null ? svc.getGatewayAndSubnetTargets() : Collections.emptySet();
+            }
+
             @Override
             public int onStartCommand(Intent intent, int flags, int startId) {
               if (intent != null && ACTION_STOP.equals(intent.getAction())) {
@@ -178,6 +326,7 @@ jobs:
                 stopSelf();
                 return START_NOT_STICKY;
               }
+              instance = this;
               userStoppedExplicitly = false;
               String ch = intent != null ? intent.getStringExtra("channel") : null;
               if (ch == null || ch.isEmpty()) ch = "Standby";
@@ -235,7 +384,239 @@ jobs:
                 }
               }
               startUdpListener();
+              startTcpHubServer();
+              startTcpConnectorLoop();
               return START_STICKY;
+            }
+
+            private void handleIncomingRawPacket(String raw, String fromIp, TcpPeerConn originConn) {
+              if (raw == null || raw.isEmpty()) return;
+              if (fromIp != null && !fromIp.contains(":") && !getLocalIpv4Set().contains(fromIp)) {
+                knownLanPeerIps.add(fromIp);
+              }
+              // Fan out across TCP mesh so Host relays between Client 2 <-> Client 3 automatically!
+              for (TcpPeerConn conn : tcpConns) {
+                if (originConn != null && conn == originConn) continue;
+                try {
+                  synchronized (conn.writer) {
+                    conn.writer.write(raw);
+                    conn.writer.newLine();
+                    conn.writer.flush();
+                  }
+                } catch (Exception e) {
+                  closeTcpConn(conn);
+                }
+              }
+              MainActivity.deliverLanPacket(raw);
+              try {
+                JSONObject obj = new JSONObject(raw);
+                if ("RING".equals(obj.optString("type")) && !MainActivity.isActivityInForeground) {
+                  showCallRingNotification(
+                    KeepAliveService.this,
+                    obj.optString("fromName", "Partner"),
+                    obj.optString("channelCode", "TOWER-01")
+                  );
+                }
+              } catch (Exception ignored) {}
+            }
+
+            private void closeTcpConn(TcpPeerConn conn) {
+              tcpConns.remove(conn);
+              activeRemoteIps.remove(conn.remoteIp);
+              try { conn.socket.close(); } catch (Exception ignored) {}
+            }
+
+            private void attachTcpSocket(final Socket s, final String remoteIp) {
+              if (remoteIp == null || getLocalIpv4Set().contains(remoteIp) || activeRemoteIps.containsKey(remoteIp)) {
+                try { s.close(); } catch (Exception ignored) {}
+                return;
+              }
+              try {
+                s.setTcpNoDelay(true);
+                s.setKeepAlive(true);
+                BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(s.getOutputStream(), StandardCharsets.UTF_8));
+                final TcpPeerConn conn = new TcpPeerConn(s, writer, remoteIp);
+                activeRemoteIps.put(remoteIp, Boolean.TRUE);
+                knownLanPeerIps.add(remoteIp);
+                tcpConns.add(conn);
+
+                Thread readerThread = new Thread(() -> {
+                  try (BufferedReader br = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while (tcpRunning && (line = br.readLine()) != null) {
+                      line = line.trim();
+                      if (!line.isEmpty()) {
+                        handleIncomingRawPacket(line, remoteIp, conn);
+                      }
+                    }
+                  } catch (Exception ignored) {
+                  } finally {
+                    closeTcpConn(conn);
+                  }
+                }, "WaveLink-TCP-Peer-" + remoteIp);
+                readerThread.setDaemon(true);
+                readerThread.start();
+              } catch (Exception e) {
+                activeRemoteIps.remove(remoteIp);
+                try { s.close(); } catch (Exception ignored) {}
+              }
+            }
+
+            private synchronized void startTcpHubServer() {
+              if (tcpRunning) return;
+              tcpRunning = true;
+              tcpAcceptThread = new Thread(() -> {
+                try {
+                  tcpServerSocket = new ServerSocket();
+                  tcpServerSocket.setReuseAddress(true);
+                  tcpServerSocket.bind(new InetSocketAddress(LAN_TCP_PORT));
+                  while (tcpRunning) {
+                    Socket client = tcpServerSocket.accept();
+                    String ip = client.getInetAddress() != null ? client.getInetAddress().getHostAddress() : null;
+                    attachTcpSocket(client, ip);
+                  }
+                } catch (Exception ignored) {
+                } finally {
+                  tcpRunning = false;
+                }
+              }, "WaveLink-TCP-Hub");
+              tcpAcceptThread.setDaemon(true);
+              tcpAcceptThread.start();
+            }
+
+            private synchronized void startTcpConnectorLoop() {
+              if (tcpConnectThread != null && tcpConnectThread.isAlive()) return;
+              tcpConnectThread = new Thread(() -> {
+                while (isRunning) {
+                  try {
+                    Set<String> candidates = getGatewayAndSubnetTargets();
+                    for (String ip : candidates) {
+                      if (!isRunning) break;
+                      if (activeRemoteIps.containsKey(ip)) continue;
+                      try {
+                        Socket s = new Socket();
+                        s.connect(new InetSocketAddress(ip, LAN_TCP_PORT), 280);
+                        attachTcpSocket(s, ip);
+                      } catch (Exception ignored) {}
+                    }
+                    Thread.sleep(2200);
+                  } catch (InterruptedException ignored) {
+                    break;
+                  } catch (Exception ignored) {}
+                }
+              }, "WaveLink-TCP-Connect");
+              tcpConnectThread.setDaemon(true);
+              tcpConnectThread.start();
+            }
+
+            private void dispatchLanInternal(final String rawJson, final boolean activeSweep) {
+              if (rawJson == null || rawJson.isEmpty()) return;
+              final String line = rawJson.replace("\\n", "").replace("\\r", "");
+              lanSendExecutor.execute(() -> {
+                // 1. Reliable unlimited-size TCP Hub fan-out
+                for (TcpPeerConn conn : tcpConns) {
+                  try {
+                    synchronized (conn.writer) {
+                      conn.writer.write(line);
+                      conn.writer.newLine();
+                      conn.writer.flush();
+                    }
+                  } catch (Exception e) {
+                    closeTcpConn(conn);
+                  }
+                }
+
+                // 2. Active gateway / subnet TCP connect if none connected yet or sweep requested
+                if (activeSweep || tcpConns.isEmpty()) {
+                  for (String ip : getGatewayAndSubnetTargets()) {
+                    if (!activeRemoteIps.containsKey(ip)) {
+                      try {
+                        Socket s = new Socket();
+                        s.connect(new InetSocketAddress(ip, LAN_TCP_PORT), 240);
+                        attachTcpSocket(s, ip);
+                      } catch (Exception ignored) {}
+                    }
+                  }
+                  for (TcpPeerConn conn : tcpConns) {
+                    try {
+                      synchronized (conn.writer) {
+                        conn.writer.write(line);
+                        conn.writer.newLine();
+                        conn.writer.flush();
+                      }
+                    } catch (Exception e) {
+                      closeTcpConn(conn);
+                    }
+                  }
+                }
+
+                // 3. UDP multi-interface broadcast + unicast fallback
+                byte[] data = line.getBytes(StandardCharsets.UTF_8);
+                try (DatagramSocket sock = new DatagramSocket()) {
+                  sock.setBroadcast(true);
+                  Set<String> targets = new HashSet<>();
+                  targets.add("255.255.255.255");
+                  targets.addAll(getGatewayAndSubnetTargets());
+                  Set<String> locals = getLocalIpv4Set();
+                  Set<String> subnetPrefixes = new HashSet<>();
+
+                  Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+                  if (ifaces != null) {
+                    while (ifaces.hasMoreElements()) {
+                      NetworkInterface nif = ifaces.nextElement();
+                      if (nif.isLoopback() || !nif.isUp()) continue;
+                      String n = nif.getName() != null ? nif.getName() : "";
+                      if (n.startsWith("rmnet") || n.startsWith("ccmni") || n.startsWith("dummy")) continue;
+                      for (InterfaceAddress ia : nif.getInterfaceAddresses()) {
+                        InetAddress bcast = ia.getBroadcast();
+                        if (bcast != null && bcast.getHostAddress() != null) {
+                          targets.add(bcast.getHostAddress());
+                        }
+                        InetAddress local = ia.getAddress();
+                        if (local instanceof Inet4Address && local.getHostAddress() != null && isPrivateIpv4(local.getHostAddress())) {
+                          String ip = local.getHostAddress();
+                          int dot = ip.lastIndexOf('.');
+                          if (dot > 0) {
+                            String prefix = ip.substring(0, dot + 1);
+                            subnetPrefixes.add(prefix);
+                            targets.add(prefix + "255");
+                          }
+                        }
+                      }
+                    }
+                  }
+                  targets.removeAll(locals);
+                  for (String host : targets) {
+                    try {
+                      sock.send(new DatagramPacket(data, data.length, InetAddress.getByName(host), LAN_UDP_PORT));
+                    } catch (Exception ignored) {}
+                  }
+
+                  // 4. On explicit Radar scan or when no peers found yet, actively probe hotspot subnet .1..254
+                  long now = System.currentTimeMillis();
+                  if ((activeSweep || (tcpConns.isEmpty() && knownLanPeerIps.isEmpty())) && data.length <= 1400 && (now - lastSubnetScanMs > 2500)) {
+                    lastSubnetScanMs = now;
+                    for (final String prefix : subnetPrefixes) {
+                      for (int hostNum = 1; hostNum <= 254; hostNum++) {
+                        final String targetIp = prefix + hostNum;
+                        if (locals.contains(targetIp)) continue;
+                        lanScanExecutor.execute(() -> {
+                          try (DatagramSocket us = new DatagramSocket()) {
+                            us.send(new DatagramPacket(data, data.length, InetAddress.getByName(targetIp), LAN_UDP_PORT));
+                          } catch (Exception ignored) {}
+                          if (!activeRemoteIps.containsKey(targetIp)) {
+                            try {
+                              Socket probe = new Socket();
+                              probe.connect(new InetSocketAddress(targetIp, LAN_TCP_PORT), 140);
+                              attachTcpSocket(probe, targetIp);
+                            } catch (Exception ignored) {}
+                          }
+                        });
+                      }
+                    }
+                  }
+                } catch (Exception ignored) {}
+              });
             }
 
             private synchronized void startUdpListener() {
@@ -253,23 +634,11 @@ jobs:
                     DatagramPacket pkt = new DatagramPacket(buf, buf.length);
                     udpSocket.receive(pkt);
                     String senderIp = pkt.getAddress() != null ? pkt.getAddress().getHostAddress() : null;
-                    if (senderIp != null && !senderIp.contains(":") && !getLocalIpv4Set().contains(senderIp)) {
-                      knownLanPeerIps.add(senderIp);
-                    } else if (senderIp != null && getLocalIpv4Set().contains(senderIp)) {
+                    if (senderIp != null && getLocalIpv4Set().contains(senderIp)) {
                       continue;
                     }
                     String raw = new String(pkt.getData(), pkt.getOffset(), pkt.getLength(), StandardCharsets.UTF_8);
-                    MainActivity.deliverLanPacket(raw);
-                    try {
-                      JSONObject obj = new JSONObject(raw);
-                      if ("RING".equals(obj.optString("type")) && !MainActivity.isActivityInForeground) {
-                        showCallRingNotification(
-                          KeepAliveService.this,
-                          obj.optString("fromName", "Partner"),
-                          obj.optString("channelCode", "TOWER-01")
-                        );
-                      }
-                    } catch (Exception ignored) {}
+                    handleIncomingRawPacket(raw, senderIp, null);
                   }
                 } catch (Exception ignored) {
                 } finally {
@@ -289,11 +658,23 @@ jobs:
             public void onDestroy() {
               isRunning = false;
               isCallConnected = false;
+              instance = null;
               udpRunning = false;
+              tcpRunning = false;
               if (udpSocket != null) {
                 try { udpSocket.close(); } catch (Exception ignored) {}
                 udpSocket = null;
               }
+              if (tcpServerSocket != null) {
+                try { tcpServerSocket.close(); } catch (Exception ignored) {}
+                tcpServerSocket = null;
+              }
+              for (TcpPeerConn conn : tcpConns) {
+                closeTcpConn(conn);
+              }
+              tcpConns.clear();
+              activeRemoteIps.clear();
+              if (tcpConnectThread != null) tcpConnectThread.interrupt();
               if (multicastLock != null && multicastLock.isHeld()) multicastLock.release();
               multicastLock = null;
               if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
@@ -339,15 +720,7 @@ jobs:
           import java.io.File;
           import java.io.FileOutputStream;
           import java.io.OutputStream;
-          import java.net.DatagramPacket;
-          import java.net.DatagramSocket;
-          import java.net.InetAddress;
-          import java.net.InterfaceAddress;
-          import java.net.NetworkInterface;
-          import java.nio.charset.StandardCharsets;
           import java.util.ArrayList;
-          import java.util.Enumeration;
-          import java.util.HashSet;
           import java.util.Set;
           import org.json.JSONArray;
           import org.json.JSONObject;
@@ -369,6 +742,17 @@ jobs:
               });
             }
 
+            private void ensureKeepAliveRunning(String label) {
+              try {
+                if (!KeepAliveService.isRunning) {
+                  Intent standbyIntent = new Intent(MainActivity.this, KeepAliveService.class);
+                  standbyIntent.putExtra("channel", label);
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(standbyIntent);
+                  else startService(standbyIntent);
+                }
+              } catch (Exception ignored) {}
+            }
+
             @Override
             public void onCreate(Bundle savedInstanceState) {
               super.onCreate(savedInstanceState);
@@ -380,14 +764,11 @@ jobs:
               if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) needed.add(Manifest.permission.POST_NOTIFICATIONS);
               if (!needed.isEmpty()) ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), 1001);
               if (getBridge() != null && getBridge().getWebView() != null) {
+                getBridge().getWebView().getSettings().setMediaPlaybackRequiresUserGesture(false);
                 getBridge().getWebView().addJavascriptInterface(new WaveLinkBridge(), "WaveLinkNative");
               }
 
-              // Keep LAN radar listening passively while app is open
-              Intent standbyIntent = new Intent(MainActivity.this, KeepAliveService.class);
-              standbyIntent.putExtra("channel", "Radar Standby");
-              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(standbyIntent);
-              else startService(standbyIntent);
+              ensureKeepAliveRunning("Radar Standby");
 
               getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
                 @Override
@@ -407,6 +788,7 @@ jobs:
               super.onResume();
               isActivityInForeground = true;
               activeInstance = this;
+              ensureKeepAliveRunning("Radar Standby");
             }
 
             @Override
@@ -460,49 +842,30 @@ jobs:
 
               @JavascriptInterface
               public void broadcastLanRadar(final String json) {
-                new Thread(() -> {
-                  try (DatagramSocket sock = new DatagramSocket()) {
-                    sock.setBroadcast(true);
-                    byte[] data = json.getBytes(StandardCharsets.UTF_8);
-                    Set<String> targets = new HashSet<>();
-                    targets.add("255.255.255.255");
-                    targets.add("192.168.43.1");
-                    targets.add("192.168.137.1");
-                    targets.add("192.168.49.1");
-                    synchronized (KeepAliveService.knownLanPeerIps) {
-                      targets.addAll(KeepAliveService.knownLanPeerIps);
-                    }
-                    Set<String> locals = KeepAliveService.getLocalIpv4Set();
-                    Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
-                    if (ifaces != null) {
-                      while (ifaces.hasMoreElements()) {
-                        NetworkInterface nif = ifaces.nextElement();
-                        if (nif.isLoopback() || !nif.isUp()) continue;
-                        for (InterfaceAddress ia : nif.getInterfaceAddresses()) {
-                          InetAddress bcast = ia.getBroadcast();
-                          if (bcast != null && bcast.getHostAddress() != null) {
-                            targets.add(bcast.getHostAddress());
-                          }
-                          InetAddress local = ia.getAddress();
-                          if (local != null && local.getHostAddress() != null && !local.getHostAddress().contains(":")) {
-                            String ip = local.getHostAddress();
-                            int lastDot = ip.lastIndexOf('.');
-                            if (lastDot > 0) {
-                              targets.add(ip.substring(0, lastDot) + ".1");
-                              targets.add(ip.substring(0, lastDot) + ".255");
-                            }
-                          }
-                        }
-                      }
-                    }
-                    targets.removeAll(locals);
-                    for (String host : targets) {
-                      try {
-                        sock.send(new DatagramPacket(data, data.length, InetAddress.getByName(host), KeepAliveService.LAN_UDP_PORT));
-                      } catch (Exception ignored) {}
-                    }
-                  } catch (Exception ignored) {}
-                }, "WaveLink-UDP-Send").start();
+                ensureKeepAliveRunning("Radar Active");
+                KeepAliveService.sendToLan(json, false);
+              }
+
+              @JavascriptInterface
+              public void scanLanRadar(final String presenceJson) {
+                ensureKeepAliveRunning("Radar Active");
+                KeepAliveService.sendToLan(presenceJson, true);
+              }
+
+              @JavascriptInterface
+              public String getLanStatusJson() {
+                try {
+                  JSONObject out = new JSONObject();
+                  out.put("tcpPeers", KeepAliveService.getConnectedTcpPeerCount());
+                  out.put("knownPeers", KeepAliveService.knownLanPeerIps.size());
+                  JSONArray gws = new JSONArray();
+                  Set<String> gwSet = KeepAliveService.getDiscoveredGatewaysSnapshot();
+                  for (String g : gwSet) gws.put(g);
+                  out.put("targets", gws);
+                  return out.toString();
+                } catch (Exception e) {
+                  return "{}";
+                }
               }
 
               @JavascriptInterface
@@ -511,6 +874,21 @@ jobs:
                   CameraManager cm = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
                   if (cm == null) return "{}";
                   JSONArray arr = new JSONArray();
+                  ArrayList<String> allIds = new ArrayList<>();
+                  for (String id : cm.getCameraIdList()) {
+                    if (!allIds.contains(id)) allIds.add(id);
+                  }
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    for (String id : cm.getCameraIdList()) {
+                      try {
+                        CameraCharacteristics cc = cm.getCameraCharacteristics(id);
+                        for (String phys : cc.getPhysicalCameraIds()) {
+                          if (!allIds.contains(phys)) allIds.add(phys);
+                        }
+                      } catch (Exception ignored) {}
+                    }
+                  }
+
                   String standardId = null;
                   String wideId = null;
                   String macroId = null;
@@ -518,65 +896,66 @@ jobs:
                   float minWideFocal = Float.MAX_VALUE;
                   float maxMacroDiopter = 0f;
 
-                  for (String id : cm.getCameraIdList()) {
-                    CameraCharacteristics cc = cm.getCameraCharacteristics(id);
-                    Integer facing = cc.get(CameraCharacteristics.LENS_FACING);
-                    if (facing == null || facing != CameraCharacteristics.LENS_FACING_BACK) continue;
+                  for (String id : allIds) {
+                    try {
+                      CameraCharacteristics cc = cm.getCameraCharacteristics(id);
+                      Integer facing = cc.get(CameraCharacteristics.LENS_FACING);
+                      if (facing == null || facing != CameraCharacteristics.LENS_FACING_BACK) continue;
 
-                    float[] focals = cc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
-                    float focal = (focals != null && focals.length > 0) ? focals[0] : 4.0f;
-                    Float minFocusObj = cc.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
-                    float minFocus = minFocusObj != null ? minFocusObj : 0f;
+                      float[] focals = cc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+                      float focal = (focals != null && focals.length > 0) ? focals[0] : 4.0f;
+                      Float minFocusObj = cc.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+                      float minFocus = minFocusObj != null ? minFocusObj : 0f;
 
-                    int maxW = 1920, maxH = 1080;
-                    StreamConfigurationMap scm = cc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
-                    if (scm != null) {
-                      Size[] sizes = scm.getOutputSizes(SurfaceTexture.class);
-                      if (sizes != null) {
-                        for (Size s : sizes) {
-                          if (s.getWidth() * s.getHeight() > maxW * maxH) {
-                            maxW = s.getWidth();
-                            maxH = s.getHeight();
+                      int maxW = 1920, maxH = 1080;
+                      StreamConfigurationMap scm = cc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+                      if (scm != null) {
+                        Size[] sizes = scm.getOutputSizes(SurfaceTexture.class);
+                        if (sizes != null) {
+                          for (Size s : sizes) {
+                            if (s.getWidth() * s.getHeight() > maxW * maxH) {
+                              maxW = s.getWidth();
+                              maxH = s.getHeight();
+                            }
                           }
                         }
                       }
-                    }
 
-                    float minZ = 1.0f, maxZ = 1.0f;
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                      Range<Float> zRange = cc.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
-                      if (zRange != null) {
-                        minZ = zRange.getLower();
-                        maxZ = zRange.getUpper();
+                      float minZ = 1.0f, maxZ = 1.0f;
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        Range<Float> zRange = cc.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+                        if (zRange != null) {
+                          minZ = zRange.getLower();
+                          maxZ = zRange.getUpper();
+                        }
                       }
-                    }
 
-                    JSONObject item = new JSONObject();
-                    item.put("id", id);
-                    item.put("focalLength", focal);
-                    item.put("minFocusDistance", minFocus);
-                    item.put("maxWidth", maxW);
-                    item.put("maxHeight", maxH);
-                    item.put("minZoom", minZ);
-                    item.put("maxZoom", maxZ);
-                    arr.put(item);
+                      JSONObject item = new JSONObject();
+                      item.put("id", id);
+                      item.put("focalLength", focal);
+                      item.put("minFocusDistance", minFocus);
+                      item.put("maxWidth", maxW);
+                      item.put("maxHeight", maxH);
+                      item.put("minZoom", minZ);
+                      item.put("maxZoom", maxZ);
+                      arr.put(item);
 
-                    int area = maxW * maxH;
-                    if (area > bestStandardArea) {
-                      bestStandardArea = area;
-                      standardId = id;
-                    }
-                    if (focal < minWideFocal && area >= 2_000_000) {
-                      minWideFocal = focal;
-                      wideId = id;
-                    }
-                    if (minFocus > maxMacroDiopter) {
-                      maxMacroDiopter = minFocus;
-                      macroId = id;
-                    }
+                      int area = maxW * maxH;
+                      if (area > bestStandardArea) {
+                        bestStandardArea = area;
+                        standardId = id;
+                      }
+                      if (focal < minWideFocal && area >= 1_900_000) {
+                        minWideFocal = focal;
+                        wideId = id;
+                      }
+                      if (minFocus > maxMacroDiopter) {
+                        maxMacroDiopter = minFocus;
+                        macroId = id;
+                      }
+                    } catch (Exception ignored) {}
                   }
 
-                  // If macro ended up same as standard, check if there is a dedicated smaller-area close-focus sensor
                   if (arr.length() >= 3 && macroId != null && macroId.equals(standardId)) {
                     for (int i = 0; i < arr.length(); i++) {
                       JSONObject obj = arr.getJSONObject(i);
@@ -588,7 +967,6 @@ jobs:
                       }
                     }
                   }
-                  // Ensure wideId isn't a tiny 2MP macro sensor when a real multi-MP sensor exists
                   if (wideId != null && wideId.equals(standardId) && arr.length() >= 2) {
                     for (int i = 0; i < arr.length(); i++) {
                       JSONObject obj = arr.getJSONObject(i);

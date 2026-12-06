@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AudioSettings,
+  CallCameraInfo,
   CallHistoryEntry,
   CameraSettings,
   ChannelMessage,
@@ -114,6 +115,8 @@ function getNativeBridge() {
         stopBackgroundService?: () => void;
         openWifiSettings?: () => void;
         broadcastLanRadar?: (json: string) => void;
+        scanLanRadar?: (json: string) => void;
+        getLanStatusJson?: () => string;
         showCallNotification?: (callerName: string, channelCode: string) => void;
       };
     }
@@ -210,6 +213,7 @@ export function useIntercom({
   const [localVideoStream, setLocalVideoStream] = useState<MediaStream | null>(null);
   const [remoteVideoStreams, setRemoteVideoStreams] = useState<Record<string, MediaStream>>({});
   const [remoteVideoFrames, setRemoteVideoFrames] = useState<Record<string, string>>({});
+  const [callCameraInfo, setCallCameraInfo] = useState<CallCameraInfo | null>(null);
 
   // Offline Zero-Internet Hotspot QR Direct state
   const [offlineRole, setOfflineRole] = useState<'none' | 'host' | 'guest'>('none');
@@ -670,8 +674,10 @@ export function useIntercom({
       rws.onerror = () => {
         // fallback cleanly
       };
-    } else {
-      // Serverless APK mode: Global Radar topic + Personal Call Inbox topic over WSS MQTT
+    }
+
+    if (!hasCustomServer) {
+      // Global Radar topic + Personal Call Inbox topic over WSS MQTT (cross-connects APK + Web/PWA browsers globally)
       const radarMqtt = new ServerlessMqttSignaling({
         topic: 'wavelink/v2/global-radar',
         clientId: `wlr-${myRadarId.slice(0, 12)}`,
@@ -729,36 +735,35 @@ export function useIntercom({
       inboxMqtt.connect();
     }
 
-    const heartbeat = window.setInterval(() => {
-      // 1. Native Android LAN UDP broadcast
+    const emitPresenceScan = (activeSweep: boolean) => {
+      const payload = JSON.stringify({
+        type: 'PRESENCE',
+        radarId: myRadarId,
+        deviceName: deviceNameRef.current,
+        mode,
+        channelHint: channelRef.current.code,
+      });
       try {
-        getNativeBridge()?.broadcastLanRadar?.(
-          JSON.stringify({
-            type: 'PRESENCE',
-            radarId: myRadarId,
-            deviceName: deviceNameRef.current,
-            mode,
-            channelHint: channelRef.current.code,
-          }),
-        );
+        if (activeSweep && getNativeBridge()?.scanLanRadar) {
+          getNativeBridge()?.scanLanRadar?.(payload);
+        } else {
+          getNativeBridge()?.broadcastLanRadar?.(payload);
+        }
       } catch {
         // non-native
       }
-
-      // 2. MQTT radar beacon
       if (radarMqttRef.current?.isOpen()) {
-        radarMqttRef.current.publish(
-          JSON.stringify({
-            type: 'PRESENCE',
-            radarId: myRadarId,
-            deviceName: deviceNameRef.current,
-            mode,
-            channelHint: channelRef.current.code,
-          }),
-        );
+        radarMqttRef.current.publish(payload);
       }
+    };
 
-      // 3. Prune peers unseen for > 25s
+    // Immediate sweep on mount / mode switch so Radar discovers Hotspot/LAN peers right away
+    emitPresenceScan(mode === 'hotspot');
+
+    const heartbeat = window.setInterval(() => {
+      emitPresenceScan(false);
+
+      // Prune peers unseen for > 25s
       const cutoff = Date.now() - 25_000;
       let changed = false;
       for (const [k, v] of radarMapRef.current.entries()) {
@@ -768,7 +773,7 @@ export function useIntercom({
         }
       }
       if (changed) setRadarPeers(Array.from(radarMapRef.current.values()));
-    }, 4500);
+    }, 3500);
 
     return () => {
       clearInterval(heartbeat);
@@ -781,6 +786,39 @@ export function useIntercom({
       inboxMqttRef.current = null;
     };
   }, [handleIncomingRing, mergeRadarPeer, mode, myRadarId]);
+
+  const rescanRadar = useCallback(() => {
+    const payload = JSON.stringify({
+      type: 'PRESENCE',
+      radarId: myRadarId,
+      deviceName: deviceNameRef.current,
+      mode,
+      channelHint: channelRef.current.code,
+    });
+    try {
+      if (getNativeBridge()?.scanLanRadar) {
+        getNativeBridge()?.scanLanRadar?.(payload);
+      } else {
+        getNativeBridge()?.broadcastLanRadar?.(payload);
+      }
+    } catch {
+      // non-native
+    }
+    if (radarMqttRef.current?.isOpen()) {
+      radarMqttRef.current.publish(payload);
+    }
+    if (radarWsRef.current?.readyState === WebSocket.OPEN) {
+      radarWsRef.current.send(
+        JSON.stringify({
+          type: 'radar:update',
+          deviceName: deviceNameRef.current,
+          avatarDataUrl: avatarRef.current,
+          mode,
+          channelHint: channelRef.current.code,
+        }),
+      );
+    }
+  }, [mode, myRadarId]);
 
   const sendCallRequest = useCallback(
     async (target: {
@@ -1463,6 +1501,7 @@ export function useIntercom({
       localVideoStreamRef.current = null;
     }
     setLocalVideoStream(null);
+    setCallCameraInfo(null);
     setIsVideoCallActive(false);
 
     for (const [remoteId, pc] of peerConnectionsRef.current.entries()) {
@@ -1543,6 +1582,7 @@ export function useIntercom({
       localVideoStreamRef.current = null;
     }
     setLocalVideoStream(null);
+    setCallCameraInfo(null);
     setIsVideoCallActive(false);
 
     if (localStreamRef.current) {
@@ -1997,6 +2037,27 @@ export function useIntercom({
           return;
         }
 
+        // Auto-register peer if data/offer arrived before hello
+        setPeers((prev) => {
+          if (prev.some((p) => p.peerId === remoteId)) return prev;
+          return [
+            ...prev,
+            {
+              peerId: remoteId,
+              deviceName: remoteName,
+              avatarDataUrl: remoteAvatar,
+              mode: 'hotspot',
+              talking: false,
+              joinedAt: Date.now(),
+              status: 'standby',
+              iceType: 'local-lan',
+            },
+          ];
+        });
+        if (!peerConnectionsRef.current.has(remoteId) && inner.type !== 'rtc:offer') {
+          void createPeerConnection(remoteId, remoteName, pid < remoteId);
+        }
+
         await handleSignalingMessage(inner, 'webrtc');
       };
 
@@ -2005,7 +2066,20 @@ export function useIntercom({
       setRttMs(4);
       acquireBackgroundProtections(cleanedCode);
 
-      // Immediate 3-packet hello burst over Hotspot LAN UDP so peer links in < 1s
+      // Active TCP/UDP LAN subnet sweep + 3-packet hello burst so Hotspot Host (Wi-Fi client OFF) and Guests link immediately
+      try {
+        getNativeBridge()?.scanLanRadar?.(
+          JSON.stringify({
+            type: 'PRESENCE',
+            radarId: myRadarId,
+            deviceName: deviceNameRef.current,
+            mode: 'hotspot',
+            channelHint: cleanedCode,
+          }),
+        );
+      } catch {
+        // non-native
+      }
       void publishLanRoomEnvelope({ type: 'presence:hello', mode: 'hotspot' });
       window.setTimeout(() => {
         if (seq === connectionSeqRef.current && lanHotspotActiveRef.current) {
@@ -2016,7 +2090,7 @@ export function useIntercom({
         if (seq === connectionSeqRef.current && lanHotspotActiveRef.current) {
           void publishLanRoomEnvelope({ type: 'presence:hello', mode: 'hotspot' });
         }
-      }, 850);
+      }, 900);
 
       if (pingIntervalRef.current) clearInterval(pingIntervalRef.current);
       pingIntervalRef.current = window.setInterval(() => {
@@ -2088,18 +2162,25 @@ export function useIntercom({
       const hasCustomServer = Boolean(getCustomServerUrl());
       const hasNativeLan = Boolean(getNativeBridge()?.broadcastLanRadar);
 
-      // In Hotspot mode on APK (or whenever native LAN UDP bridge exists without custom server),
-      // connect directly over local Wi-Fi/Hotspot LAN UDP + WebRTC with ZERO internet dependency!
+      // In Hotspot mode on APK (or whenever native LAN TCP/UDP bridge exists without custom server),
+      // connect directly over local Wi-Fi/Hotspot LAN Hub + WebRTC with ZERO internet dependency!
       if (targetMode === 'hotspot' && hasNativeLan && !hasCustomServer) {
         return connectHotspotLan(cleanedCode, targetPasscode, seq);
       }
 
-      if (isNativeCapacitorOrigin() && !hasCustomServer) {
+      // In Internet mode without custom server, unify Web/PWA and Android APK on the same global E2EE N-user signaling mesh
+      if (!hasCustomServer && (targetMode === 'internet' || isNativeCapacitorOrigin())) {
         const ok = await connectServerlessWss(cleanedCode, targetPasscode, targetMode, seq);
-        if (!ok && seq === connectionSeqRef.current) {
-          shouldStayConnectedRef.current = false;
+        if (ok || isNativeCapacitorOrigin()) {
+          if (!ok && seq === connectionSeqRef.current) {
+            shouldStayConnectedRef.current = false;
+          }
+          return ok;
         }
-        return ok;
+        // On non-native Web browsers with an offline local server, fall through to /api/channels/join
+        if (seq !== connectionSeqRef.current) return false;
+        setConnectError(null);
+        setConnectionState('connecting');
       }
 
       try {
@@ -2363,22 +2444,48 @@ export function useIntercom({
       facing: 'user' | 'environment',
       lens: LensMode = 'standard',
       zoom = 1.0,
-    ): Promise<MediaStream> => {
+      overrideDeviceId?: string,
+    ) => {
       const cfg = cameraSettingsRef.current;
-      const result = await acquireHardwareLensStream({
+      return acquireHardwareLensStream({
         facing,
         lensMode: lens,
         zoomLevel: zoom,
         torchEnabled: cfg?.torchEnabled ?? false,
         resolutionPreset: cfg?.resolutionPreset ?? (cfg?.highResVideo ? '1080p' : '720p'),
-        customRearDeviceId: cfg?.customRearDeviceId,
+        customRearDeviceId: overrideDeviceId !== undefined ? (overrideDeviceId || undefined) : cfg?.customRearDeviceId,
         purpose: 'call',
         withAudio: false,
       });
-      return result.stream;
     },
     [],
   );
+
+  const releaseActiveLocalVideo = useCallback(async () => {
+    if (videoFallbackElRef.current) {
+      videoFallbackElRef.current.srcObject = null;
+    }
+    if (localVideoStreamRef.current) {
+      for (const oldTrack of localVideoStreamRef.current.getTracks()) {
+        oldTrack.stop();
+      }
+      localVideoStreamRef.current = null;
+      setLocalVideoStream(null);
+      // Android Camera2 HAL needs a brief gap to release a physical rear sensor before opening Ultra-Wide / Macro
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  }, []);
+
+  const updateCallCameraTelemetry = useCallback((res: Awaited<ReturnType<typeof acquireHardwareLensStream>>) => {
+    setCallCameraInfo({
+      width: res.actualWidth,
+      height: res.actualHeight,
+      zoom: res.appliedZoom,
+      label: res.activeLabel,
+      activeDeviceId: res.activeDeviceId,
+      rearCameras: res.rearCameras.map((c) => ({ deviceId: c.deviceId, label: c.label })),
+    });
+  }, []);
 
   const toggleVideoCall = useCallback(async () => {
     if (isVideoCallActive) {
@@ -2389,9 +2496,11 @@ export function useIntercom({
     try {
       const activeLens = cameraSettingsRef.current?.lensMode ?? 'standard';
       const activeZoom = cameraSettingsRef.current?.zoomLevel ?? 1.0;
-      const stream = await acquireLensStream(callFacingMode, activeLens, activeZoom);
+      const res = await acquireLensStream(callFacingMode, activeLens, activeZoom);
+      const stream = res.stream;
       localVideoStreamRef.current = stream;
       setLocalVideoStream(stream);
+      updateCallCameraTelemetry(res);
       setIsVideoCallActive(true);
       activeSessionHadVideoRef.current = true;
 
@@ -2448,7 +2557,7 @@ export function useIntercom({
     } catch {
       setMicError('CAM_DENIED');
     }
-  }, [acquireLensStream, callFacingMode, isVideoCallActive, peers.length, renegotiatePeer, sendSignal, stopLocalVideo]);
+  }, [acquireLensStream, callFacingMode, isVideoCallActive, peers.length, renegotiatePeer, sendSignal, stopLocalVideo, updateCallCameraTelemetry]);
 
   const flipCallCamera = useCallback(async () => {
     const nextFacing = callFacingMode === 'user' ? 'environment' : 'user';
@@ -2458,15 +2567,15 @@ export function useIntercom({
     try {
       const activeLens = cameraSettingsRef.current?.lensMode ?? 'standard';
       const activeZoom = cameraSettingsRef.current?.zoomLevel ?? 1.0;
-      const nextStream = await acquireLensStream(nextFacing, activeLens, activeZoom);
+      await releaseActiveLocalVideo();
+      const res = await acquireLensStream(nextFacing, activeLens, activeZoom, '');
+      const nextStream = res.stream;
       const newTrack = nextStream.getVideoTracks()[0];
       if (!newTrack) return;
 
-      for (const oldTrack of localVideoStreamRef.current?.getTracks() ?? []) {
-        oldTrack.stop();
-      }
       localVideoStreamRef.current = nextStream;
       setLocalVideoStream(nextStream);
+      updateCallCameraTelemetry(res);
       if (videoFallbackElRef.current) {
         videoFallbackElRef.current.srcObject = nextStream;
         void videoFallbackElRef.current.play().catch(() => {});
@@ -2476,12 +2585,19 @@ export function useIntercom({
         const sender = pc.getSenders().find((s) => s.track?.kind === 'video');
         if (sender) {
           await sender.replaceTrack(newTrack);
+          applyHighBitrateVideoParams(pc);
+        }
+      }
+      if (offlinePcRef.current) {
+        const sender = offlinePcRef.current.getSenders().find((s) => s.track?.kind === 'video');
+        if (sender) {
+          await sender.replaceTrack(newTrack);
         }
       }
     } catch {
       // Ignore flip error
     }
-  }, [acquireLensStream, callFacingMode, isVideoCallActive]);
+  }, [acquireLensStream, callFacingMode, isVideoCallActive, releaseActiveLocalVideo, updateCallCameraTelemetry]);
 
   // Live switch Wide / Macro physical lens, custom rear sensor, or resolution while a video call is active
   useEffect(() => {
@@ -2489,28 +2605,36 @@ export function useIntercom({
     let cancelled = false;
     void (async () => {
       try {
-        const nextStream = await acquireLensStream(
+        await releaseActiveLocalVideo();
+        if (cancelled) return;
+        const res = await acquireLensStream(
           callFacingMode,
           cameraSettings.lensMode,
           cameraSettings.zoomLevel,
         );
+        const nextStream = res.stream;
         if (cancelled) {
           for (const tr of nextStream.getTracks()) tr.stop();
           return;
         }
         const newTrack = nextStream.getVideoTracks()[0];
         if (!newTrack) return;
-        for (const oldTrack of localVideoStreamRef.current?.getTracks() ?? []) {
-          oldTrack.stop();
-        }
         localVideoStreamRef.current = nextStream;
         setLocalVideoStream(nextStream);
+        updateCallCameraTelemetry(res);
         if (videoFallbackElRef.current) {
           videoFallbackElRef.current.srcObject = nextStream;
           void videoFallbackElRef.current.play().catch(() => {});
         }
         for (const pc of peerConnectionsRef.current.values()) {
           const sender = pc.getSenders().find((s) => s.track?.kind === 'video');
+          if (sender) {
+            await sender.replaceTrack(newTrack);
+            applyHighBitrateVideoParams(pc);
+          }
+        }
+        if (offlinePcRef.current) {
+          const sender = offlinePcRef.current.getSenders().find((s) => s.track?.kind === 'video');
           if (sender) {
             await sender.replaceTrack(newTrack);
           }
@@ -2529,6 +2653,8 @@ export function useIntercom({
     cameraSettings?.resolutionPreset,
     cameraSettings?.customRearDeviceId,
     isVideoCallActive,
+    releaseActiveLocalVideo,
+    updateCallCameraTelemetry,
   ]);
 
   // Apply zoom/torch live without restarting camera stream when slider moves
@@ -2542,6 +2668,17 @@ export function useIntercom({
         torchEnabled: cameraSettings.torchEnabled,
         resolutionPreset: cameraSettings.resolutionPreset,
         purpose: 'call',
+      }).then((info) => {
+        setCallCameraInfo((prev) =>
+          prev
+            ? {
+                ...prev,
+                width: info.actualWidth || prev.width,
+                height: info.actualHeight || prev.height,
+                zoom: info.appliedZoom,
+              }
+            : prev,
+        );
       });
     }
   }, [cameraSettings?.zoomLevel, cameraSettings?.torchEnabled, cameraSettings?.lensMode, isVideoCallActive]);
@@ -2566,12 +2703,12 @@ export function useIntercom({
       );
     }
 
-    const anyWithoutP2P =
-      peers.length > 0 &&
-      Array.from(peerConnectionsRef.current.values()).some((pc) => pc.connectionState !== 'connected');
-    const hasSignaling = wsRef.current?.readyState === WebSocket.OPEN || Boolean(mqttRef.current);
+    const hasSignaling =
+      wsRef.current?.readyState === WebSocket.OPEN ||
+      Boolean(mqttRef.current) ||
+      lanHotspotActiveRef.current;
 
-    if (anyWithoutP2P && hasSignaling && !pcmProcessorRef.current) {
+    if (hasSignaling && !pcmProcessorRef.current) {
       try {
         const ctx = getAudioContext();
         if (ctx.state === 'suspended') {
@@ -2587,9 +2724,11 @@ export function useIntercom({
 
         processor.onaudioprocess = (ev) => {
           if (!isTalkingRef.current && !audioSettingsRef.current.openMic) return;
-          const stillMissingP2P = Array.from(peerConnectionsRef.current.values()).some(
-            (pc) => pc.connectionState !== 'connected',
-          );
+          const stillMissingP2P =
+            peerConnectionsRef.current.size > 0 &&
+            Array.from(peerConnectionsRef.current.values()).some(
+              (pc) => pc.connectionState !== 'connected',
+            );
           if (!stillMissingP2P) return;
 
           const input = ev.inputBuffer.getChannelData(0);
@@ -2624,7 +2763,7 @@ export function useIntercom({
         // Fallback PCM stream optional
       }
     }
-  }, [ensureLocalMic, peers.length, sendSignal, startSpectrumLoop]);
+  }, [ensureLocalMic, sendSignal, startSpectrumLoop]);
 
   const stopTalking = useCallback(() => {
     if (!isTalkingRef.current) return;
@@ -2782,10 +2921,20 @@ export function useIntercom({
     async (file: Blob, fileName: string, kind: 'video' | 'photo', caption?: string) => {
       const transferId = crypto.randomUUID ? crypto.randomUUID() : `vid-${Date.now()}-${Math.random()}`;
       const mimeType = file.type || (kind === 'video' ? 'video/mp4' : 'image/jpeg');
-      const totalChunks = Math.max(1, Math.ceil(file.size / LARGE_MEDIA_CHUNK_BYTES));
       const { code, pass } = channelRef.current;
 
       setUploadProgress(1);
+
+      const activeDcs: RTCDataChannel[] = [];
+      if (offlineDcRef.current?.readyState === 'open') activeDcs.push(offlineDcRef.current);
+      for (const peer of peers) {
+        const dc = dataChannelsRef.current.get(peer.peerId);
+        if (dc?.readyState === 'open') activeDcs.push(dc);
+      }
+
+      const hasRelayFallback = activeDcs.length < Math.max(1, peers.length) || (!offlineConnected && activeDcs.length === 0);
+      const chunkSize = hasRelayFallback ? 32 * 1024 : LARGE_MEDIA_CHUNK_BYTES;
+      const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
 
       const startPacket = {
         type: 'media:chunk-start',
@@ -2800,15 +2949,6 @@ export function useIntercom({
         avatarDataUrl: avatarRef.current,
       };
 
-      const activeDcs: RTCDataChannel[] = [];
-      if (offlineDcRef.current?.readyState === 'open') activeDcs.push(offlineDcRef.current);
-      for (const peer of peers) {
-        const dc = dataChannelsRef.current.get(peer.peerId);
-        if (dc?.readyState === 'open') activeDcs.push(dc);
-      }
-
-      const hasRelayFallback = activeDcs.length < Math.max(1, peers.length) || (!offlineConnected && activeDcs.length === 0);
-
       const dispatchJson = async (frameJson: string) => {
         for (const dc of activeDcs) {
           if (dc.readyState === 'open') {
@@ -2818,9 +2958,7 @@ export function useIntercom({
             if (frameJson.length <= DATA_CHUNK_SIZE) {
               dc.send(frameJson);
             } else {
-              // Chunk inside DC if > 16KB
               const partCount = Math.ceil(frameJson.length / DATA_CHUNK_SIZE);
-              // Actually WebRTC DC handles up to 256KB messages directly in Chrome/Android; use 48KB subchunks if large
               if (frameJson.length <= 60_000) {
                 dc.send(frameJson);
               } else {
@@ -2851,8 +2989,8 @@ export function useIntercom({
         }
 
         for (let idx = 0; idx < totalChunks; idx++) {
-          const start = idx * LARGE_MEDIA_CHUNK_BYTES;
-          const end = Math.min(file.size, start + LARGE_MEDIA_CHUNK_BYTES);
+          const start = idx * chunkSize;
+          const end = Math.min(file.size, start + chunkSize);
           const sliceBuf = await file.slice(start, end).arrayBuffer();
           const b64 = arrayBufferToBase64(sliceBuf);
           const enc = await encryptPayload(code || 'OFFLINE', pass || 'HOTSPOT', b64);
@@ -3143,6 +3281,7 @@ export function useIntercom({
     sendLargeMediaFile,
     // Radar, Trusted Contacts & Call Requests
     radarPeers,
+    rescanRadar,
     trustedContacts,
     removeTrustedContact,
     connectTrustedContact,
@@ -3161,6 +3300,7 @@ export function useIntercom({
     localVideoStream,
     remoteVideoStreams,
     remoteVideoFrames,
+    callCameraInfo,
     toggleVideoCall,
     flipCallCamera,
     // Offline hotspot direct QR & System Wi-Fi opener

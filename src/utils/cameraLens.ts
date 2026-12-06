@@ -129,6 +129,7 @@ async function probeDeviceCapabilities(device: MediaDeviceInfo): Promise<CameraH
   } finally {
     if (stream) {
       for (const t of stream.getTracks()) t.stop();
+      await new Promise((r) => setTimeout(r, 90));
     }
   }
 }
@@ -167,7 +168,6 @@ export async function resolveRearDeviceId(
 
   // 3. Heuristic probe if browser exposes multiple physical rear sensors (e.g. camera2 0, 2, 3)
   if (rearCameras.length > 1) {
-    // Try probing unknown sensors only once per session when user switches to wide or macro
     if (lensMode !== 'standard') {
       const profiles: CameraHardwareProfile[] = [];
       for (const cam of rearCameras.slice(0, 5)) {
@@ -176,15 +176,13 @@ export async function resolveRearDeviceId(
       }
       if (profiles.length > 1) {
         if (lensMode === 'wide') {
-          const minZoomCam = profiles.find((p) => p.minZoom < 0.9);
+          const minZoomCam = profiles.find((p) => p.minZoom < 0.95);
           if (minZoomCam) return { targetDeviceId: minZoomCam.deviceId, rearCameras };
-          // Often second rear camera in Camera2 list is ultra-wide
           return { targetDeviceId: profiles[1].deviceId, rearCameras };
         }
         if (lensMode === 'macro') {
-          // Dedicated macro sensor on Android often has fixed close focus or <= 2MP/5MP resolution
           const dedicatedMacro = profiles.find(
-            (p, i) => i > 0 && p.maxWidth <= 2048 && p.maxHeight <= 1536,
+            (p, i) => i > 0 && p.maxWidth <= 2560 && p.maxHeight <= 1920,
           );
           if (dedicatedMacro) return { targetDeviceId: dedicatedMacro.deviceId, rearCameras };
           const manualCam = profiles.find((p) => p.supportsManualFocus && p.minFocusDistance <= 0.15);
@@ -207,9 +205,7 @@ export function getDesiredResolution(
 ): { width: number; height: number; maxCaptureDim: number } {
   const mode = preset || 'auto';
   if (mode === '4k') {
-    return purpose === 'capture'
-      ? { width: 3840, height: 2160, maxCaptureDim: 3840 }
-      : { width: 1920, height: 1080, maxCaptureDim: 1920 };
+    return { width: 3840, height: 2160, maxCaptureDim: 3840 };
   }
   if (mode === '1080p') {
     return { width: 1920, height: 1080, maxCaptureDim: 1920 };
@@ -250,58 +246,81 @@ export async function applyLiveLensConstraints(
   const zCaps = caps.zoom as { min?: number; max?: number } | undefined;
   const minZoom = typeof zCaps?.min === 'number' ? zCaps.min : 1.0;
   const maxZoom = typeof zCaps?.max === 'number' ? zCaps.max : 1.0;
-  const hasHardwareZoom = Boolean(zCaps && (maxZoom > 1.1 || minZoom < 0.95));
+  const hasHardwareZoom = Boolean(zCaps && (maxZoom > 1.05 || minZoom < 0.99));
 
-  // CRITICAL: For Wide mode, zoom out to hardware minZoom (e.g. 0.5x / 0.6x) when supported!
   const requestedZoom =
     options.lensMode === 'wide'
       ? minZoom < 0.99
         ? minZoom
         : 1.0
       : options.lensMode === 'macro'
-        ? Math.max(2.0, options.zoomLevel)
+        ? Math.max(2.2, options.zoomLevel)
         : options.zoomLevel;
 
   const clampedZoom = Math.max(minZoom, Math.min(maxZoom, requestedZoom));
 
-  const advanced: Record<string, unknown> = {};
-  if (hasHardwareZoom) {
-    advanced.zoom = clampedZoom;
-  }
-
-  if (Array.isArray(caps.focusMode)) {
-    if (options.lensMode === 'macro' && caps.focusMode.includes('manual')) {
-      advanced.focusMode = 'manual';
-      const fdCaps = caps.focusDistance as { min?: number } | undefined;
-      if (typeof fdCaps?.min === 'number') {
-        advanced.focusDistance = fdCaps.min;
-      }
-    } else if (caps.focusMode.includes('continuous')) {
-      advanced.focusMode = 'continuous';
-    }
-  }
-
-  if (caps.torch) {
-    advanced.torch = options.torchEnabled;
-  }
-
+  // Step 1: Apply target resolution independently
   try {
     await track.applyConstraints({
       width: { ideal: targetW },
       height: { ideal: targetH },
-      ...(Object.keys(advanced).length > 0
-        ? { advanced: [advanced as MediaTrackConstraintSet] }
-        : {}),
     });
   } catch {
-    if (Object.keys(advanced).length > 0) {
+    // ignore if hardware locks stream dimensions
+  }
+
+  // Step 2: Apply hardware zoom independently (enables 0.5x/0.6x Wide on logical multi-cam)
+  if (hasHardwareZoom) {
+    try {
+      await track.applyConstraints({
+        advanced: [{ zoom: clampedZoom } as MediaTrackConstraintSet],
+      });
+    } catch {
+      // ignore if zoom step rejected
+    }
+  }
+
+  // Step 3: Apply manual closest focus for Macro independently
+  if (Array.isArray(caps.focusMode)) {
+    if (options.lensMode === 'macro' && caps.focusMode.includes('manual')) {
+      const fdCaps = caps.focusDistance as { min?: number } | undefined;
       try {
         await track.applyConstraints({
-          advanced: [advanced as MediaTrackConstraintSet],
+          advanced: [
+            {
+              focusMode: 'manual',
+              ...(typeof fdCaps?.min === 'number' ? { focusDistance: fdCaps.min } : {}),
+            } as MediaTrackConstraintSet,
+          ],
         });
       } catch {
-        // ignore unsupported device constraint
+        try {
+          await track.applyConstraints({
+            advanced: [{ focusMode: 'manual' } as MediaTrackConstraintSet],
+          });
+        } catch {
+          // ignore unsupported focus
+        }
       }
+    } else if (caps.focusMode.includes('continuous')) {
+      try {
+        await track.applyConstraints({
+          advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet],
+        });
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  // Step 4: Apply torch independently
+  if (caps.torch) {
+    try {
+      await track.applyConstraints({
+        advanced: [{ torch: options.torchEnabled } as MediaTrackConstraintSet],
+      });
+    } catch {
+      // ignore
     }
   }
 

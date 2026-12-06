@@ -10,6 +10,7 @@ import {
   Lock,
   QrCode,
   Radar,
+  RefreshCw,
   ScanLine,
   Settings,
   Trash2,
@@ -43,6 +44,7 @@ interface RadarPanelProps {
     mode?: TransportMode;
   }) => Promise<void>;
   onOpenWifiSettings: () => void;
+  onRescanRadar?: () => void;
   offlineRole: 'none' | 'host' | 'guest';
   offlineOfferCode: string;
   offlineAnswerCode: string;
@@ -68,6 +70,7 @@ export function RadarPanel({
   onRemoveTrusted,
   onSendCallRequest,
   onOpenWifiSettings,
+  onRescanRadar,
   offlineRole,
   offlineOfferCode,
   offlineAnswerCode,
@@ -90,12 +93,23 @@ export function RadarPanel({
   const [offlineError, setOfflineError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [scanningQr, setScanningQr] = useState(false);
+  const [rescanningRadar, setRescanningRadar] = useState(false);
 
   const scanVideoRef = useRef<HTMLVideoElement | null>(null);
   const scanStreamRef = useRef<MediaStream | null>(null);
   const scanRafRef = useRef<number | null>(null);
   const selectionCardRef = useRef<HTMLFormElement | null>(null);
   const pairInputRef = useRef<HTMLInputElement | null>(null);
+
+  const triggerRadarScan = useCallback(() => {
+    setRescanningRadar(true);
+    onRescanRadar?.();
+    window.setTimeout(() => setRescanningRadar(false), 1400);
+  }, [onRescanRadar]);
+
+  useEffect(() => {
+    triggerRadarScan();
+  }, [triggerRadarScan]);
 
   const stopQrScanner = useCallback(() => {
     if (scanRafRef.current !== null) {
@@ -285,25 +299,35 @@ export function RadarPanel({
             {mobileCopy.radarTitle}
           </h2>
         </div>
-        <button
-          type="button"
-          onClick={onOpenWifiSettings}
-          className="min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0"
-        >
-          <Settings className="w-3.5 h-3.5 text-orange-600" />
-          <span>{mobileCopy.radarOpenWifiBtn}</span>
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={triggerRadarScan}
+            className="min-h-[36px] px-2.5 py-1 rounded-xl bg-orange-50 dark:bg-orange-950/40 hover:bg-orange-100 dark:hover:bg-orange-900/50 text-orange-700 dark:text-orange-300 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${rescanningRadar ? 'animate-spin' : ''}`} />
+            <span>{t.dir === 'rtl' ? (rescanningRadar ? 'در حال جستجو...' : 'اسکن مجدد') : (rescanningRadar ? 'Scanning...' : 'Rescan')}</span>
+          </button>
+          <button
+            type="button"
+            onClick={onOpenWifiSettings}
+            className="min-h-[36px] px-2.5 py-1 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+          >
+            <Settings className="w-3.5 h-3.5 text-orange-600" />
+            <span>{mobileCopy.radarOpenWifiBtn}</span>
+          </button>
+        </div>
       </div>
 
       {mode === 'hotspot' ? (
-        <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/70 rounded-xl px-3 py-2 border border-slate-200 dark:border-slate-700">
+        <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/70 rounded-xl px-3 py-1.5 border border-slate-200 dark:border-slate-700">
           {mobileCopy.hotspotOfflineHint}
         </p>
       ) : null}
 
       {/* ShareIt-Style Live Visual Radar Dish */}
-      <div className="relative rounded-2xl bg-slate-950 border border-slate-800 py-5 px-3 flex flex-col items-center justify-center overflow-hidden">
-        <div className="relative w-52 h-52 flex items-center justify-center">
+      <div className="relative rounded-2xl bg-slate-950 border border-slate-800 py-4 px-3 flex flex-col items-center justify-center overflow-hidden">
+        <div className="relative w-48 h-48 flex items-center justify-center">
           {/* Concentric rings */}
           <div className="absolute inset-0 rounded-full border border-emerald-500/20" />
           <div className="absolute inset-6 rounded-full border border-emerald-500/25" />
@@ -312,15 +336,20 @@ export function RadarPanel({
           <div
             className="absolute inset-0 rounded-full animate-spin pointer-events-none"
             style={{
-              animationDuration: '4.5s',
+              animationDuration: rescanningRadar ? '1.6s' : '4.5s',
               background:
-                'conic-gradient(from 0deg, rgba(234,88,12,0.28) 0deg, rgba(234,88,12,0) 65deg, transparent 360deg)',
+                'conic-gradient(from 0deg, rgba(234,88,12,0.32) 0deg, rgba(234,88,12,0) 65deg, transparent 360deg)',
             }}
           />
-          {/* Center Self Radar Node */}
-          <div className="relative z-10 w-12 h-12 rounded-full bg-orange-600 text-white border-2 border-orange-300 flex items-center justify-center shadow-lg">
-            {mode === 'hotspot' ? <Wifi className="w-5 h-5" /> : <Globe className="w-5 h-5" />}
-          </div>
+          {/* Center Self Radar Node (Tappable to rescan immediately) */}
+          <button
+            type="button"
+            onClick={triggerRadarScan}
+            className="relative z-10 w-12 h-12 rounded-full bg-orange-600 hover:bg-orange-500 active:scale-95 text-white border-2 border-orange-300 flex items-center justify-center shadow-lg transition-transform"
+            title={t.dir === 'rtl' ? 'جستجوی مجدد رادار' : 'Tap to rescan Radar'}
+          >
+            {mode === 'hotspot' ? <Wifi className={`w-5 h-5 ${rescanningRadar ? 'animate-pulse' : ''}`} /> : <Globe className={`w-5 h-5 ${rescanningRadar ? 'animate-pulse' : ''}`} />}
+          </button>
 
           {/* Real Discovered Peers plotted around Radar */}
           {radarPeers.slice(0, 6).map((peer, idx) => {
