@@ -1,8 +1,55 @@
 export type TransportMode = 'internet' | 'hotspot';
 
-export type LanguageCode = 'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 'de';
+export type LanguageCode =
+  | 'fa'
+  | 'en'
+  | 'ar'
+  | 'tr'
+  | 'ru'
+  | 'es'
+  | 'fr'
+  | 'de'
+  | 'ku'
+  | 'ur'
+  | 'ps'
+  | 'az'
+  | 'uz'
+  | 'hy'
+  | 'ka'
+  | 'zh'
+  | 'ja'
+  | 'ko'
+  | 'hi'
+  | 'bn'
+  | 'id'
+  | 'ms'
+  | 'pt'
+  | 'it'
+  | 'nl'
+  | 'pl'
+  | 'uk'
+  | 'sv';
 
-export type AppTab = 'radio' | 'media' | 'security' | 'language';
+export type AppTab = 'radio' | 'media' | 'history' | 'language';
+
+export type ThemeMode = 'dark' | 'light' | 'system' | 'schedule';
+
+export interface ThemeConfig {
+  mode: ThemeMode;
+  lightStart: string; // HH:MM
+  darkStart: string; // HH:MM
+}
+
+export type AudioQuality = 'standard' | 'high' | 'ultra';
+
+export type LensMode = 'wide' | 'standard' | 'macro';
+
+export interface CameraSettings {
+  lensMode: LensMode;
+  zoomLevel: number; // 1.0 to 5.0 (for macro/magnifier)
+  torchEnabled: boolean;
+  highResVideo: boolean;
+}
 
 export interface PeerInfo {
   peerId: string;
@@ -17,6 +64,52 @@ export interface PeerInfo {
   iceType?: 'local-lan' | 'p2p-stun' | 'ws-relay' | 'connecting';
 }
 
+export interface RadarPeer {
+  radarId: string;
+  deviceName: string;
+  avatarDataUrl?: string;
+  mode: TransportMode;
+  source: 'lan-udp' | 'ws-radar' | 'mqtt-radar';
+  channelHint?: string;
+  online: boolean;
+  lastSeen: number;
+}
+
+export interface TrustedContact {
+  id: string; // peerName/radarId normalized key
+  radarId?: string;
+  deviceName: string;
+  avatarDataUrl?: string;
+  channelCode: string;
+  passcode: string;
+  mode: TransportMode;
+  lastConnectedAt: number;
+}
+
+export interface IncomingCallInvite {
+  id: string;
+  fromRadarId: string;
+  fromName: string;
+  fromAvatar?: string;
+  channelCode: string;
+  passcode?: string;
+  mode: TransportMode;
+  receivedAt: number;
+}
+
+export interface CallHistoryEntry {
+  id: string;
+  channelCode: string;
+  mode: TransportMode;
+  participants: Array<{ name: string; avatarDataUrl?: string }>;
+  maxTotalParticipants: number;
+  sessionType: 'one-to-one' | 'group';
+  startedAt: number;
+  endedAt: number;
+  durationSec: number;
+  hadVideo: boolean;
+}
+
 export interface ChannelMessage {
   id: string;
   kind: 'photo' | 'video' | 'text' | 'sos' | 'status';
@@ -28,6 +121,8 @@ export interface ChannelMessage {
   text?: string;
   imageDataUrl?: string;
   videoDataUrl?: string;
+  fileName?: string;
+  fileSize?: number;
   caption?: string;
   statusCode?: string;
   encrypted: boolean;
@@ -46,8 +141,9 @@ export interface AudioSettings {
   echoCancellation: boolean;
   autoGainControl: boolean;
   rogerBeep: boolean;
-  speakerGain: number; // 0.5 to 3.0 (50% - 300%)
+  speakerGain: number; // 0.3 to 3.0 (30% - 300%)
   openMic: boolean;
+  audioQuality: AudioQuality;
 }
 
 export interface NetworkInfo {

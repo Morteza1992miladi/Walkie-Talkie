@@ -197,6 +197,36 @@ function sanitizeAvatar(raw: unknown): string | undefined {
 
 const rooms = new Map<string, Map<string, ConnectedPeer>>();
 
+interface RadarDirectoryEntry {
+  radarId: string;
+  deviceName: string;
+  avatarDataUrl?: string;
+  mode: 'internet' | 'hotspot';
+  channelHint?: string;
+  ws: WebSocket;
+  lastSeen: number;
+}
+
+const radarPeers = new Map<string, RadarDirectoryEntry>();
+
+function broadcastRadarDirectory(): void {
+  const snapshot = Array.from(radarPeers.values()).map((entry) => ({
+    radarId: entry.radarId,
+    deviceName: entry.deviceName,
+    avatarDataUrl: entry.avatarDataUrl,
+    mode: entry.mode,
+    channelHint: entry.channelHint,
+    online: true,
+    lastSeen: entry.lastSeen,
+  }));
+  const payload = JSON.stringify({ type: 'radar:peers', peers: snapshot });
+  for (const entry of radarPeers.values()) {
+    if (entry.ws.readyState === WebSocket.OPEN) {
+      entry.ws.send(payload);
+    }
+  }
+}
+
 function getRoomPeersSummary(channelCode: string) {
   const room = rooms.get(channelCode);
   if (!room) return [];
@@ -489,11 +519,19 @@ async function startServer() {
 
   const httpServer = http.createServer(app);
   const wss = new WebSocketServer({ noServer: true, maxPayload: 20 * 1024 * 1024 });
+  const radarWss = new WebSocketServer({ noServer: true, maxPayload: 512 * 1024 });
 
   httpServer.on('upgrade', (request, socket, head) => {
     const reqUrl = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
     if (reqUrl.pathname !== '/ws') {
       // Allow Vite HMR upgrade in dev if present, otherwise ignore
+      return;
+    }
+
+    if (reqUrl.searchParams.get('radar') === '1') {
+      radarWss.handleUpgrade(request, socket, head, (ws) => {
+        radarWss.emit('connection', ws, reqUrl);
+      });
       return;
     }
 
@@ -507,6 +545,75 @@ async function startServer() {
 
     wss.handleUpgrade(request, socket, head, (ws) => {
       wss.emit('connection', ws, ticket);
+    });
+  });
+
+  radarWss.on('connection', (ws: WebSocket, reqUrl: URL) => {
+    const radarId = (reqUrl.searchParams.get('id') || crypto.randomUUID()).slice(0, 64);
+    const initialName = sanitizeDeviceName(reqUrl.searchParams.get('name'), 'Field-Unit');
+    const initialMode = reqUrl.searchParams.get('mode') === 'hotspot' ? 'hotspot' : 'internet';
+
+    const entry: RadarDirectoryEntry = {
+      radarId,
+      deviceName: initialName,
+      mode: initialMode,
+      ws,
+      lastSeen: Date.now(),
+    };
+    radarPeers.set(radarId, entry);
+    broadcastRadarDirectory();
+
+    ws.on('message', (raw) => {
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      const type = msg.type;
+      if (type === 'radar:update') {
+        entry.deviceName = sanitizeDeviceName(msg.deviceName, entry.deviceName);
+        if ('avatarDataUrl' in msg) {
+          entry.avatarDataUrl = sanitizeAvatar(msg.avatarDataUrl);
+        }
+        if (msg.mode === 'hotspot' || msg.mode === 'internet') {
+          entry.mode = msg.mode;
+        }
+        if (typeof msg.channelHint === 'string') {
+          entry.channelHint = sanitizeChannelCode(msg.channelHint);
+        }
+        entry.lastSeen = Date.now();
+        broadcastRadarDirectory();
+        return;
+      }
+
+      if (type === 'radar:ring') {
+        const targetId = typeof msg.targetRadarId === 'string' ? msg.targetRadarId : '';
+        const target = radarPeers.get(targetId);
+        if (!target || target.ws.readyState !== WebSocket.OPEN) return;
+        target.ws.send(
+          JSON.stringify({
+            type: 'radar:ring',
+            id: typeof msg.id === 'string' ? msg.id : crypto.randomUUID(),
+            fromRadarId: radarId,
+            fromName: entry.deviceName,
+            fromAvatar: entry.avatarDataUrl,
+            channelCode: sanitizeChannelCode(msg.channelCode),
+            passcode: typeof msg.passcode === 'string' ? msg.passcode.slice(0, 64) : undefined,
+            mode: msg.mode === 'hotspot' ? 'hotspot' : 'internet',
+            timestamp: Date.now(),
+          }),
+        );
+      }
+    });
+
+    ws.on('close', () => {
+      const current = radarPeers.get(radarId);
+      if (current && current.ws === ws) {
+        radarPeers.delete(radarId);
+        broadcastRadarDirectory();
+      }
     });
   });
 
@@ -691,6 +798,22 @@ async function startServer() {
             iv: msg.iv,
             ciphertext: msg.ciphertext,
             timestamp: Date.now(),
+          },
+          peerId,
+        );
+        return;
+      }
+
+      if (type === 'media:chunk-start' || type === 'media:chunk' || type === 'media:chunk-end') {
+        if (typeof msg.transferId !== 'string') return;
+        if (typeof msg.data === 'string' && msg.data.length > 2 * 1024 * 1024) return;
+        broadcastToRoom(
+          channelCode,
+          {
+            ...msg,
+            fromPeerId: peerId,
+            deviceName: peer.deviceName,
+            avatarDataUrl: peer.avatarDataUrl,
           },
           peerId,
         );

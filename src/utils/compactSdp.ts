@@ -83,12 +83,17 @@ function stripRedundantSdpLines(rawSdp: string): string {
 async function deflateBytes(input: Uint8Array): Promise<Uint8Array | null> {
   if (typeof CompressionStream === 'undefined') return null;
   try {
-    const cs = new CompressionStream('deflate-raw');
-    const writer = cs.writable.getWriter();
-    await writer.write(new Uint8Array(input));
-    await writer.close();
-    const buf = await new Response(cs.readable).arrayBuffer();
-    return new Uint8Array(buf);
+    return await Promise.race<Uint8Array | null>([
+      (async () => {
+        const cs = new CompressionStream('deflate-raw');
+        const writer = cs.writable.getWriter();
+        await writer.write(new Uint8Array(input));
+        await writer.close();
+        const buf = await new Response(cs.readable).arrayBuffer();
+        return new Uint8Array(buf);
+      })(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 400)),
+    ]);
   } catch {
     return null;
   }

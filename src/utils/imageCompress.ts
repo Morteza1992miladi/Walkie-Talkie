@@ -1,28 +1,35 @@
 export async function compressVideoFrameToDataUrl(
   video: HTMLVideoElement,
-  maxDimension = 1280,
-  quality = 0.78,
+  maxDimension = 1920,
+  quality = 0.9,
+  digitalZoom = 1,
 ): Promise<string> {
-  const width = video.videoWidth || 1280;
-  const height = video.videoHeight || 720;
-  const scale = Math.min(1, maxDimension / Math.max(width, height));
-  const targetW = Math.max(1, Math.round(width * scale));
-  const targetH = Math.max(1, Math.round(height * scale));
+  const vw = video.videoWidth || 1280;
+  const vh = video.videoHeight || 720;
+  const zoom = Math.max(1, Math.min(6, digitalZoom));
+  const cropW = vw / zoom;
+  const cropH = vh / zoom;
+  const sx = (vw - cropW) / 2;
+  const sy = (vh - cropH) / 2;
+
+  const scale = Math.min(1, maxDimension / Math.max(vw, vh));
+  const targetW = Math.max(1, Math.round(vw * scale));
+  const targetH = Math.max(1, Math.round(vh * scale));
 
   const canvas = document.createElement('canvas');
   canvas.width = targetW;
   canvas.height = targetH;
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Canvas 2D unavailable');
-  ctx.drawImage(video, 0, 0, targetW, targetH);
+  ctx.drawImage(video, sx, sy, cropW, cropH, 0, 0, targetW, targetH);
 
   return canvas.toDataURL('image/jpeg', quality);
 }
 
 export async function compressFileToDataUrl(
   file: File,
-  maxDimension = 1280,
-  quality = 0.78,
+  maxDimension = 1920,
+  quality = 0.9,
 ): Promise<string> {
   const bitmap = await createImageBitmap(file);
   const scale = Math.min(1, maxDimension / Math.max(bitmap.width, bitmap.height));
@@ -42,7 +49,7 @@ export async function compressFileToDataUrl(
 
 export async function compressAvatarToDataUrl(file: File): Promise<string> {
   const bitmap = await createImageBitmap(file);
-  const size = 128;
+  const size = 160;
   const minSide = Math.min(bitmap.width, bitmap.height);
   const sx = Math.floor((bitmap.width - minSide) / 2);
   const sy = Math.floor((bitmap.height - minSide) / 2);
@@ -55,10 +62,10 @@ export async function compressAvatarToDataUrl(file: File): Promise<string> {
   ctx.drawImage(bitmap, sx, sy, minSide, minSide, 0, 0, size, size);
   bitmap.close();
 
-  return canvas.toDataURL('image/jpeg', 0.75);
+  return canvas.toDataURL('image/jpeg', 0.85);
 }
 
-export function fileToDataUrl(file: File): Promise<string> {
+export function fileToDataUrl(file: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result || ''));
@@ -67,21 +74,57 @@ export function fileToDataUrl(file: File): Promise<string> {
   });
 }
 
-export async function downloadMediaDataUrl(dataUrl: string, baseName: string): Promise<void> {
-  const mimeMatch = dataUrl.match(/^data:([^;]+);/);
-  const mime = mimeMatch?.[1] || 'application/octet-stream';
+export function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunk = 0x8000;
+  let result = '';
+  for (let i = 0; i < bytes.length; i += chunk) {
+    result += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(result);
+}
+
+export function base64ToUint8Array(b64: string): Uint8Array<ArrayBuffer> {
+  const bin = atob(b64);
+  const out = new Uint8Array(new ArrayBuffer(bin.length));
+  for (let i = 0; i < bin.length; i++) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+export async function downloadMediaDataUrl(
+  mediaUrl: string,
+  baseName: string,
+  preferredFileName?: string,
+): Promise<void> {
+  let mime = 'application/octet-stream';
+  let dataUrlToSave = mediaUrl;
+
+  if (mediaUrl.startsWith('blob:')) {
+    const res = await fetch(mediaUrl);
+    const blob = await res.blob();
+    mime = blob.type || 'video/mp4';
+    dataUrlToSave = await fileToDataUrl(blob);
+  } else {
+    const mimeMatch = mediaUrl.match(/^data:([^;]+);/);
+    mime = mimeMatch?.[1] || 'application/octet-stream';
+  }
+
   const ext = mime.includes('png')
     ? 'png'
     : mime.includes('webp')
       ? 'webp'
       : mime.includes('mp4')
         ? 'mp4'
-        : mime.includes('webm')
-          ? 'webm'
-          : mime.includes('video')
-            ? 'mp4'
-            : 'jpg';
-  const fileName = `${baseName}.${ext}`;
+        : mime.includes('quicktime')
+          ? 'mov'
+          : mime.includes('webm')
+            ? 'webm'
+            : mime.includes('video')
+              ? 'mp4'
+              : 'jpg';
+  const fileName = preferredFileName || `${baseName}.${ext}`;
 
   // Use native Android MediaStore bridge when running inside WaveLink APK
   const nativeBridge = (
@@ -90,16 +133,16 @@ export async function downloadMediaDataUrl(dataUrl: string, baseName: string): P
     }
   ).WaveLinkNative;
 
-  if (nativeBridge?.saveToDownloads) {
+  if (nativeBridge?.saveToDownloads && dataUrlToSave.length < 18 * 1024 * 1024) {
     try {
-      const ok = nativeBridge.saveToDownloads(dataUrl, fileName);
+      const ok = nativeBridge.saveToDownloads(dataUrlToSave, fileName);
       if (ok) return;
     } catch {
       // Fallback to browser Blob download
     }
   }
 
-  const response = await fetch(dataUrl);
+  const response = await fetch(mediaUrl);
   const blob = await response.blob();
   const objectUrl = URL.createObjectURL(blob);
   const link = document.createElement('a');

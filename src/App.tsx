@@ -1,16 +1,27 @@
 import { useEffect, useState } from 'react';
 import {
-  Camera,
+  BellRing,
+  Clock,
+  History,
   Languages,
   Lock,
+  MessageSquare,
+  PhoneCall,
   Radio,
-  Shield,
+  Settings,
   ShieldAlert,
   Unlock,
   User,
   X,
 } from 'lucide-react';
-import type { AppTab, AudioSettings, AuthUser, LanguageCode } from './types/intercom';
+import type {
+  AppTab,
+  AudioSettings,
+  AuthUser,
+  CameraSettings,
+  LanguageCode,
+  ThemeConfig,
+} from './types/intercom';
 import { TRANSLATIONS } from './i18n/translations';
 import { MOBILE_COPY } from './i18n/mobileCopy';
 import { useIntercom } from './hooks/useIntercom';
@@ -18,8 +29,27 @@ import { RadioTransceiverPanel } from './components/RadioTransceiverPanel';
 import { CameraMediaPanel } from './components/CameraMediaPanel';
 import { ConnectionSecurityPanel } from './components/ConnectionSecurityPanel';
 import { LanguageTabPanel } from './components/LanguageTabPanel';
+import { HistoryTabPanel, formatDuration } from './components/HistoryTabPanel';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { resolveApiUrl } from './utils/serverUrl';
+
+export function isLightWindowActive(now: Date, lightStart: string, darkStart: string): boolean {
+  const parseMin = (hhmm: string, fallback: number): number => {
+    const parts = hhmm.split(':');
+    const h = Number(parts[0]);
+    const m = Number(parts[1]);
+    if (Number.isNaN(h) || Number.isNaN(m)) return fallback;
+    return Math.max(0, Math.min(1439, h * 60 + m));
+  };
+  const lightMin = parseMin(lightStart, 7 * 60);
+  const darkMin = parseMin(darkStart, 19 * 60);
+  const nowMin = now.getHours() * 60 + now.getMinutes();
+  if (lightMin === darkMin) return false;
+  if (lightMin < darkMin) {
+    return nowMin >= lightMin && nowMin < darkMin;
+  }
+  return nowMin >= lightMin || nowMin < darkMin;
+}
 
 export default function App() {
   const [lang, setLang] = useState<LanguageCode>(() => {
@@ -27,11 +57,32 @@ export default function App() {
     return saved && saved in TRANSLATIONS ? saved : 'fa';
   });
 
-  const [isDark, setIsDark] = useState<boolean>(() => {
-    return localStorage.getItem('wavelink_theme') === 'dark';
+  const [themeConfig, setThemeConfig] = useState<ThemeConfig>(() => {
+    try {
+      const saved = localStorage.getItem('wavelink_theme_config');
+      if (saved) return JSON.parse(saved) as ThemeConfig;
+    } catch {
+      // ignore
+    }
+    const legacy = localStorage.getItem('wavelink_theme');
+    return {
+      mode: legacy === 'dark' ? 'dark' : legacy === 'light' ? 'light' : 'system',
+      lightStart: '07:00',
+      darkStart: '19:00',
+    };
   });
 
+  const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(() => {
+    return typeof window !== 'undefined' && window.matchMedia
+      ? window.matchMedia('(prefers-color-scheme: dark)').matches
+      : false;
+  });
+
+  const [scheduleTick, setScheduleTick] = useState(0);
+
   const [activeTab, setActiveTab] = useState<AppTab>('radio');
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
   const [deviceName, setDeviceName] = useState<string>(() => {
     return localStorage.getItem('wavelink_device') || 'دکل ۱ - تکنسین';
   });
@@ -42,7 +93,18 @@ export default function App() {
   const [audioSettings, setAudioSettings] = useState<AudioSettings>(() => {
     try {
       const saved = localStorage.getItem('wavelink_audio');
-      if (saved) return JSON.parse(saved) as AudioSettings;
+      if (saved) {
+        const parsed = JSON.parse(saved) as Partial<AudioSettings>;
+        return {
+          noiseSuppression: parsed.noiseSuppression ?? true,
+          echoCancellation: parsed.echoCancellation ?? true,
+          autoGainControl: parsed.autoGainControl ?? true,
+          rogerBeep: parsed.rogerBeep ?? true,
+          speakerGain: typeof parsed.speakerGain === 'number' ? parsed.speakerGain : 1.6,
+          openMic: Boolean(parsed.openMic),
+          audioQuality: parsed.audioQuality ?? 'high',
+        };
+      }
     } catch {
       // ignore
     }
@@ -53,6 +115,22 @@ export default function App() {
       rogerBeep: true,
       speakerGain: 1.6,
       openMic: false,
+      audioQuality: 'high',
+    };
+  });
+
+  const [cameraSettings, setCameraSettings] = useState<CameraSettings>(() => {
+    try {
+      const saved = localStorage.getItem('wavelink_camera_config');
+      if (saved) return JSON.parse(saved) as CameraSettings;
+    } catch {
+      // ignore
+    }
+    return {
+      lensMode: 'standard',
+      zoomLevel: 1.0,
+      torchEnabled: false,
+      highResVideo: true,
     };
   });
 
@@ -73,14 +151,41 @@ export default function App() {
   }, [lang, t.dir]);
 
   useEffect(() => {
-    if (isDark) {
-      document.documentElement.classList.add('dark');
-      localStorage.setItem('wavelink_theme', 'dark');
-    } else {
-      document.documentElement.classList.remove('dark');
-      localStorage.setItem('wavelink_theme', 'light');
+    if (!window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = (e: MediaQueryListEvent) => setSystemPrefersDark(e.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  useEffect(() => {
+    if (themeConfig.mode !== 'schedule') return;
+    const id = window.setInterval(() => setScheduleTick((n) => n + 1), 30_000);
+    return () => clearInterval(id);
+  }, [themeConfig.mode]);
+
+  const resolvedIsDark = (() => {
+    if (themeConfig.mode === 'dark') return true;
+    if (themeConfig.mode === 'light') return false;
+    if (themeConfig.mode === 'system') return systemPrefersDark;
+    // 'schedule'
+    void scheduleTick;
+    return !isLightWindowActive(new Date(), themeConfig.lightStart, themeConfig.darkStart);
+  })();
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', resolvedIsDark);
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', resolvedIsDark ? '#020617' : '#ffffff');
     }
-  }, [isDark]);
+    try {
+      localStorage.setItem('wavelink_theme_config', JSON.stringify(themeConfig));
+      localStorage.setItem('wavelink_theme', resolvedIsDark ? 'dark' : 'light');
+    } catch {
+      // ignore
+    }
+  }, [resolvedIsDark, themeConfig]);
 
   useEffect(() => {
     try {
@@ -89,6 +194,14 @@ export default function App() {
       // ignore
     }
   }, [audioSettings]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('wavelink_camera_config', JSON.stringify(cameraSettings));
+    } catch {
+      // ignore
+    }
+  }, [cameraSettings]);
 
   const handleDeviceNameChange = (name: string) => {
     setDeviceName(name);
@@ -123,6 +236,7 @@ export default function App() {
     avatarDataUrl,
     authToken,
     audioSettings,
+    cameraSettings,
     onIncomingSos: (senderName) => {
       setSosAlertFrom(senderName);
     },
@@ -159,8 +273,8 @@ export default function App() {
 
   const navItems: Array<{ id: AppTab; label: string; icon: typeof Radio }> = [
     { id: 'radio', label: t.tabs.radio, icon: Radio },
-    { id: 'media', label: t.tabs.media, icon: Camera },
-    { id: 'security', label: t.tabs.security, icon: Shield },
+    { id: 'media', label: t.tabs.media, icon: MessageSquare },
+    { id: 'history', label: mobileCopy.historyTab, icon: History },
     { id: 'language', label: t.tabs.language, icon: Languages },
   ];
 
@@ -176,11 +290,11 @@ export default function App() {
   return (
     <div className="min-h-screen bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
       {/* Top Bar Contract: Brand wordmark — Desktop nav links — Primary action */}
-      <header className="sticky top-0 z-30 h-[52px] bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 px-4 lg:px-8 flex items-center justify-between gap-4">
+      <header className="sticky top-0 z-30 h-[52px] bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 px-4 lg:px-8 flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 shrink-0">
           <button
             type="button"
-            onClick={() => setActiveTab('security')}
+            onClick={() => setSettingsOpen(true)}
             className="w-8 h-8 rounded-full overflow-hidden bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center shrink-0"
             aria-label={mobileCopy.avatarTitle}
           >
@@ -195,7 +309,7 @@ export default function App() {
           </span>
         </div>
 
-        <nav className="hidden lg:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-400">
+        <nav className="hidden lg:flex items-center gap-5 text-sm font-medium text-slate-600 dark:text-slate-400">
           {navItems.map((item) => (
             <button
               key={item.id}
@@ -213,6 +327,12 @@ export default function App() {
         </nav>
 
         <div className="flex items-center gap-2 shrink-0">
+          {isLinkReady ? (
+            <div className="flex items-center gap-1 font-mono text-xs font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
+              <Clock className="w-3.5 h-3.5" />
+              <span>{formatDuration(intercom.sessionElapsedSec)}</span>
+            </div>
+          ) : null}
           <PWAInstallButton
             variant="header"
             label={mobileCopy.installBtn}
@@ -223,14 +343,65 @@ export default function App() {
           />
           <button
             type="button"
+            onClick={() => setSettingsOpen(true)}
+            className="min-h-[38px] min-w-[38px] rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 flex items-center justify-center shrink-0"
+            aria-label={mobileCopy.avatarTitle}
+          >
+            <Settings className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
             onClick={() => setScreenLocked(true)}
-            className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            className="min-h-[38px] px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
           >
             <Lock className="w-3.5 h-3.5" />
             <span>{t.security.screenLock}</span>
           </button>
         </div>
       </header>
+
+      {/* Incoming Call Request / Ring Notification Banner */}
+      {intercom.incomingCallInvite ? (
+        <div className="bg-orange-600 text-white px-4 py-3 flex flex-wrap items-center justify-between gap-3 shadow-md">
+          <div className="flex items-center gap-2.5 min-w-0">
+            {intercom.incomingCallInvite.fromAvatar ? (
+              <img
+                src={intercom.incomingCallInvite.fromAvatar}
+                alt={intercom.incomingCallInvite.fromName}
+                className="w-9 h-9 rounded-full object-cover border-2 border-white shrink-0"
+              />
+            ) : (
+              <BellRing className="w-5 h-5 shrink-0 animate-bounce" />
+            )}
+            <div className="min-w-0">
+              <div className="text-xs font-bold opacity-90">{mobileCopy.radarIncomingTitle}</div>
+              <div className="text-sm font-bold truncate">
+                {intercom.incomingCallInvite.fromName} · {intercom.incomingCallInvite.channelCode}
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('radio');
+                void intercom.acceptCallInvite();
+              }}
+              className="min-h-[38px] px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <PhoneCall className="w-3.5 h-3.5" />
+              <span>{mobileCopy.radarIncomingAccept}</span>
+            </button>
+            <button
+              type="button"
+              onClick={intercom.dismissCallInvite}
+              className="min-h-[38px] px-3 py-1.5 rounded-xl bg-black/25 hover:bg-black/40 text-white font-bold text-xs whitespace-nowrap"
+            >
+              {mobileCopy.radarIncomingDecline}
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       {/* Incoming Emergency SOS Banner */}
       {sosAlertFrom ? (
@@ -276,12 +447,22 @@ export default function App() {
                 avatarDataUrl={avatarDataUrl}
                 peers={intercom.peers}
                 rttMs={intercom.rttMs}
+                sessionElapsedSec={intercom.sessionElapsedSec}
+                sessionMaxPeers={intercom.sessionMaxPeers}
                 isTalking={intercom.isTalking}
                 micError={intercom.micError}
                 connectError={intercom.connectError}
                 spectrum={intercom.spectrum}
                 receivingFrom={intercom.receivingFrom}
+                uploadProgress={intercom.uploadProgress}
                 audioSettings={audioSettings}
+                onUpdateAudioSettings={(patch) =>
+                  setAudioSettings((prev) => ({ ...prev, ...patch }))
+                }
+                cameraSettings={cameraSettings}
+                onUpdateCameraSettings={(patch) =>
+                  setCameraSettings((prev) => ({ ...prev, ...patch }))
+                }
                 offlineConnected={intercom.offlineConnected}
                 isVideoCallActive={intercom.isVideoCallActive}
                 localVideoStream={intercom.localVideoStream}
@@ -305,8 +486,27 @@ export default function App() {
                 onSendSos={async () => {
                   await intercom.sendMessage({ kind: 'sos', text: t.radio.sosButton });
                 }}
-                onOpenSecurityTab={() => setActiveTab('security')}
-                onOpenCameraTab={() => setActiveTab('media')}
+                onSendQuickPhoto={async (imageDataUrl, caption) => {
+                  await intercom.sendMessage({ kind: 'photo', imageDataUrl, caption });
+                }}
+                onSendQuickLargeMedia={async (file, fileName, kind, caption) => {
+                  await intercom.sendLargeMediaFile(file, fileName, kind, caption);
+                }}
+                onLockScreen={() => setScreenLocked(true)}
+                radarPeers={intercom.radarPeers}
+                trustedContacts={intercom.trustedContacts}
+                onConnectTrusted={intercom.connectTrustedContact}
+                onRemoveTrusted={intercom.removeTrustedContact}
+                onSendCallRequest={intercom.sendCallRequest}
+                onOpenWifiSettings={intercom.openSystemWifiSettings}
+                offlineRole={intercom.offlineRole}
+                offlineOfferCode={intercom.offlineOfferCode}
+                offlineAnswerCode={intercom.offlineAnswerCode}
+                offlineGenerating={intercom.offlineGenerating}
+                onStartOfflineHost={intercom.startOfflineHost}
+                onJoinOfflineHost={intercom.joinOfflineHost}
+                onCompleteOfflineHost={intercom.completeOfflineHost}
+                onCloseOfflineDirect={intercom.closeOfflineDirect}
               />
             ) : null}
 
@@ -316,53 +516,24 @@ export default function App() {
                 mobileCopy={mobileCopy}
                 isConnected={isLinkReady}
                 messages={intercom.messages}
-                onSendPhoto={async (imageDataUrl, caption) => {
-                  await intercom.sendMessage({ kind: 'photo', imageDataUrl, caption });
-                }}
-                onSendVideo={async (videoDataUrl, caption) => {
-                  await intercom.sendMessage({ kind: 'video', videoDataUrl, caption });
-                }}
+                uploadProgress={intercom.uploadProgress}
                 onSendText={async (text) => {
                   await intercom.sendMessage({ kind: 'text', text });
                 }}
               />
             ) : null}
 
-            {activeTab === 'security' ? (
-              <ConnectionSecurityPanel
-                t={t}
+            {activeTab === 'history' ? (
+              <HistoryTabPanel
                 mobileCopy={mobileCopy}
-                mode={intercom.mode}
-                deviceName={deviceName}
-                onChangeDeviceName={handleDeviceNameChange}
-                avatarDataUrl={avatarDataUrl}
-                onChangeAvatar={handleAvatarChange}
-                audioSettings={audioSettings}
-                onUpdateAudioSettings={(patch) =>
-                  setAudioSettings((prev) => ({ ...prev, ...patch }))
-                }
-                authUser={authUser}
-                onAuthSuccess={handleAuthSuccess}
-                onSignOut={() => {
-                  setAuthToken(null);
-                  setAuthUser(null);
+                historyEntries={intercom.historyEntries}
+                trustedContacts={intercom.trustedContacts}
+                onClearHistory={intercom.clearHistory}
+                onReconnectTrusted={async (contact) => {
+                  const ok = await intercom.connectTrustedContact(contact);
+                  if (ok) setActiveTab('radio');
+                  return ok;
                 }}
-                onQuickJoinChannel={(code) => {
-                  intercom.setChannelCode(code);
-                  setActiveTab('radio');
-                }}
-                isDark={isDark}
-                onToggleTheme={() => setIsDark((d) => !d)}
-                onLockScreen={() => setScreenLocked(true)}
-                offlineRole={intercom.offlineRole}
-                offlineOfferCode={intercom.offlineOfferCode}
-                offlineAnswerCode={intercom.offlineAnswerCode}
-                offlineConnected={intercom.offlineConnected}
-                offlineGenerating={intercom.offlineGenerating}
-                onStartOfflineHost={intercom.startOfflineHost}
-                onJoinOfflineHost={intercom.joinOfflineHost}
-                onCompleteOfflineHost={intercom.completeOfflineHost}
-                onCloseOfflineDirect={intercom.closeOfflineDirect}
               />
             ) : null}
 
@@ -384,51 +555,22 @@ export default function App() {
                   mobileCopy={mobileCopy}
                   isConnected={isLinkReady}
                   messages={intercom.messages}
-                  onSendPhoto={async (imageDataUrl, caption) => {
-                    await intercom.sendMessage({ kind: 'photo', imageDataUrl, caption });
-                  }}
-                  onSendVideo={async (videoDataUrl, caption) => {
-                    await intercom.sendMessage({ kind: 'video', videoDataUrl, caption });
-                  }}
+                  uploadProgress={intercom.uploadProgress}
                   onSendText={async (text) => {
                     await intercom.sendMessage({ kind: 'text', text });
                   }}
                 />
               ) : (
-                <ConnectionSecurityPanel
-                  t={t}
+                <HistoryTabPanel
                   mobileCopy={mobileCopy}
-                  mode={intercom.mode}
-                  deviceName={deviceName}
-                  onChangeDeviceName={handleDeviceNameChange}
-                  avatarDataUrl={avatarDataUrl}
-                  onChangeAvatar={handleAvatarChange}
-                  audioSettings={audioSettings}
-                  onUpdateAudioSettings={(patch) =>
-                    setAudioSettings((prev) => ({ ...prev, ...patch }))
-                  }
-                  authUser={authUser}
-                  onAuthSuccess={handleAuthSuccess}
-                  onSignOut={() => {
-                    setAuthToken(null);
-                    setAuthUser(null);
+                  historyEntries={intercom.historyEntries}
+                  trustedContacts={intercom.trustedContacts}
+                  onClearHistory={intercom.clearHistory}
+                  onReconnectTrusted={async (contact) => {
+                    const ok = await intercom.connectTrustedContact(contact);
+                    if (ok) setActiveTab('radio');
+                    return ok;
                   }}
-                  onQuickJoinChannel={(code) => {
-                    intercom.setChannelCode(code);
-                    setActiveTab('radio');
-                  }}
-                  isDark={isDark}
-                  onToggleTheme={() => setIsDark((d) => !d)}
-                  onLockScreen={() => setScreenLocked(true)}
-                  offlineRole={intercom.offlineRole}
-                  offlineOfferCode={intercom.offlineOfferCode}
-                  offlineAnswerCode={intercom.offlineAnswerCode}
-                  offlineConnected={intercom.offlineConnected}
-                  offlineGenerating={intercom.offlineGenerating}
-                  onStartOfflineHost={intercom.startOfflineHost}
-                  onJoinOfflineHost={intercom.joinOfflineHost}
-                  onCompleteOfflineHost={intercom.completeOfflineHost}
-                  onCloseOfflineDirect={intercom.closeOfflineDirect}
                 />
               )}
             </div>
@@ -436,7 +578,7 @@ export default function App() {
         </div>
       </main>
 
-      {/* Mobile Fixed Bottom Tab Bar */}
+      {/* Mobile Fixed Bottom 4-Tab Bar */}
       <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 pb-safe">
         <div className="grid grid-cols-4 items-center h-16">
           {navItems.map((item) => {
@@ -453,8 +595,8 @@ export default function App() {
                     : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                 }`}
               >
-                <Icon className="w-[22px] h-[22px]" />
-                <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">
+                <Icon className="w-[21px] h-[21px]" />
+                <span className="text-[10px] font-semibold tracking-tight whitespace-nowrap truncate max-w-full px-1">
                   {item.label}
                 </span>
               </button>
@@ -462,6 +604,66 @@ export default function App() {
           })}
         </div>
       </nav>
+
+      {/* Device Profile, Theme & Audio Preferences Modal */}
+      {settingsOpen ? (
+        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="w-full max-w-xl bg-slate-100 dark:bg-slate-950 rounded-t-3xl sm:rounded-3xl border border-slate-200 dark:border-slate-800 max-h-[90vh] flex flex-col overflow-hidden shadow-2xl">
+            <div className="px-4 py-3 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <div className="flex items-center gap-2 font-bold text-sm text-slate-900 dark:text-slate-100">
+                <Settings className="w-4 h-4 text-orange-600" />
+                <span>{deviceName}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(false)}
+                className="min-h-[38px] min-w-[38px] rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center"
+                aria-label={mobileCopy.closeLabel}
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-4 overflow-y-auto">
+              <ConnectionSecurityPanel
+                t={t}
+                mobileCopy={mobileCopy}
+                mode={intercom.mode}
+                deviceName={deviceName}
+                onChangeDeviceName={handleDeviceNameChange}
+                avatarDataUrl={avatarDataUrl}
+                onChangeAvatar={handleAvatarChange}
+                audioSettings={audioSettings}
+                onUpdateAudioSettings={(patch) =>
+                  setAudioSettings((prev) => ({ ...prev, ...patch }))
+                }
+                cameraSettings={cameraSettings}
+                onUpdateCameraSettings={(patch) =>
+                  setCameraSettings((prev) => ({ ...prev, ...patch }))
+                }
+                themeConfig={themeConfig}
+                onUpdateThemeConfig={(patch) =>
+                  setThemeConfig((prev) => ({ ...prev, ...patch }))
+                }
+                authUser={authUser}
+                onAuthSuccess={handleAuthSuccess}
+                onSignOut={() => {
+                  setAuthToken(null);
+                  setAuthUser(null);
+                }}
+                onQuickJoinChannel={(code) => {
+                  intercom.setChannelCode(code);
+                  setSettingsOpen(false);
+                  setActiveTab('radio');
+                }}
+                onLockScreen={() => {
+                  setSettingsOpen(false);
+                  setScreenLocked(true);
+                }}
+              />
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {/* Pocket / Tower Screen Lock Overlay */}
       {screenLocked ? (

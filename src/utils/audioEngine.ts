@@ -1,3 +1,5 @@
+import type { AudioQuality } from '../types/intercom';
+
 let sharedAudioCtx: AudioContext | null = null;
 let keepAliveOsc: OscillatorNode | null = null;
 let keepAliveGain: GainNode | null = null;
@@ -172,7 +174,30 @@ export function playSosAlertSound(): void {
   }
 }
 
-export function preferHighQualityOpus(sdp: string): string {
+export function playCallInviteRingtone(): void {
+  try {
+    const ctx = getAudioContext();
+    const now = ctx.currentTime;
+    const notes = [660, 880, 1046];
+    for (let i = 0; i < notes.length; i++) {
+      const start = now + i * 0.16;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(notes[i], start);
+      gain.gain.setValueAtTime(0.14, start);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + 0.14);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(start);
+      osc.stop(start + 0.15);
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+export function preferHighQualityOpus(sdp: string, quality: AudioQuality = 'high'): string {
   const lines = sdp.split('\r\n');
   let opusPayload: string | null = null;
   for (const line of lines) {
@@ -184,12 +209,13 @@ export function preferHighQualityOpus(sdp: string): string {
   }
   if (!opusPayload) return sdp;
 
+  const bitrate = quality === 'ultra' ? 128000 : quality === 'standard' ? 40000 : 80000;
   const fmtpPrefix = `a=fmtp:${opusPayload}`;
   let replaced = false;
   const updated = lines.map((line) => {
     if (line.startsWith(fmtpPrefix)) {
       replaced = true;
-      return `${fmtpPrefix} minptime=10;useinbandfec=1;usedtx=0;maxaveragebitrate=64000`;
+      return `${fmtpPrefix} minptime=10;useinbandfec=1;usedtx=0;maxaveragebitrate=${bitrate}`;
     }
     return line;
   });
@@ -200,7 +226,7 @@ export function preferHighQualityOpus(sdp: string): string {
       updated.splice(
         rtpmapIndex + 1,
         0,
-        `${fmtpPrefix} minptime=10;useinbandfec=1;usedtx=0;maxaveragebitrate=64000`,
+        `${fmtpPrefix} minptime=10;useinbandfec=1;usedtx=0;maxaveragebitrate=${bitrate}`,
       );
     }
   }

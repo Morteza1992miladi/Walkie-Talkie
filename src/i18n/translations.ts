@@ -1,4 +1,5 @@
 import type { LanguageCode } from '../types/intercom';
+import { buildExtraTranslations, EXTRA_LANGUAGE_META } from './extraTranslations';
 
 export interface TranslationDict {
   langName: string;
@@ -131,7 +132,7 @@ export interface TranslationDict {
   };
 }
 
-export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
+const BASE_TRANSLATIONS: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 'de', TranslationDict> = {
   fa: {
     langName: 'Persian',
     nativeName: 'فارسی',
@@ -1174,6 +1175,11 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
   },
 };
 
+export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
+  ...BASE_TRANSLATIONS,
+  ...buildExtraTranslations(BASE_TRANSLATIONS.en, BASE_TRANSLATIONS.fa),
+};
+
 export const LANGUAGE_LIST: Array<{ code: LanguageCode; nativeName: string; langName: string; dir: 'rtl' | 'ltr' }> = [
   { code: 'fa', nativeName: 'فارسی', langName: 'Persian', dir: 'rtl' },
   { code: 'en', nativeName: 'English', langName: 'English', dir: 'ltr' },
@@ -1183,4 +1189,5 @@ export const LANGUAGE_LIST: Array<{ code: LanguageCode; nativeName: string; lang
   { code: 'es', nativeName: 'Español', langName: 'Spanish', dir: 'ltr' },
   { code: 'fr', nativeName: 'Français', langName: 'French', dir: 'ltr' },
   { code: 'de', nativeName: 'Deutsch', langName: 'German', dir: 'ltr' },
+  ...EXTRA_LANGUAGE_META,
 ];

@@ -43,12 +43,17 @@ jobs:
             'android.permission.MODIFY_AUDIO_SETTINGS',
             'android.permission.ACCESS_NETWORK_STATE',
             'android.permission.ACCESS_WIFI_STATE',
+            'android.permission.CHANGE_WIFI_STATE',
+            'android.permission.CHANGE_WIFI_MULTICAST_STATE',
+            'android.permission.ACCESS_FINE_LOCATION',
+            'android.permission.ACCESS_COARSE_LOCATION',
             'android.permission.WAKE_LOCK',
             'android.permission.FOREGROUND_SERVICE',
             'android.permission.FOREGROUND_SERVICE_MICROPHONE',
             'android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK',
             'android.permission.POST_NOTIFICATIONS',
             'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
+            'android.permission.USE_FULL_SCREEN_INTENT',
           ];
           for (const p of perms) {
             const tag = `<uses-permission android:name="${p}" />`;
@@ -57,7 +62,7 @@ jobs:
             }
           }
           if (!xml.includes('KeepAliveService')) {
-            const svc = '<service android:name=".KeepAliveService" android:exported="false" android:foregroundServiceType="mediaPlayback|microphone" />';
+            const svc = '<service android:name=".KeepAliveService" android:exported="false" android:stopWithTask="false" android:foregroundServiceType="mediaPlayback|microphone" />';
             xml = xml.replace('</application>', '    ' + svc + '\n    </application>');
           }
           fs.writeFileSync(manifestPath, xml, 'utf8');
@@ -73,39 +78,102 @@ jobs:
           import android.app.NotificationManager;
           import android.app.PendingIntent;
           import android.app.Service;
+          import android.content.Context;
           import android.content.Intent;
           import android.content.pm.PackageManager;
           import android.content.pm.ServiceInfo;
+          import android.net.wifi.WifiManager;
           import android.os.Build;
           import android.os.IBinder;
           import android.os.PowerManager;
           import androidx.core.app.NotificationCompat;
           import androidx.core.content.ContextCompat;
+          import java.net.DatagramPacket;
+          import java.net.DatagramSocket;
+          import java.net.InetSocketAddress;
+          import java.nio.charset.StandardCharsets;
+          import org.json.JSONObject;
 
           public class KeepAliveService extends Service {
             public static volatile boolean isRunning = false;
+            public static volatile boolean isCallConnected = false;
+            public static volatile boolean userStoppedExplicitly = false;
+            public static final int LAN_UDP_PORT = 45678;
             private static final String CHANNEL_ID = "wavelink_bg";
+            private static final String RING_CHANNEL_ID = "wavelink_ring";
+            public static final String ACTION_STOP = "com.wavelink.intercom.ACTION_STOP";
+
             private PowerManager.WakeLock wakeLock;
+            private WifiManager.WifiLock wifiLock;
+            private volatile boolean udpRunning = false;
+            private Thread udpThread;
+            private DatagramSocket udpSocket;
+
+            public static void ensureNotificationChannels(Context ctx) {
+              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                NotificationManager nm = ctx.getSystemService(NotificationManager.class);
+                if (nm == null) return;
+                NotificationChannel bg = new NotificationChannel(CHANNEL_ID, "WaveLink Background", NotificationManager.IMPORTANCE_LOW);
+                nm.createNotificationChannel(bg);
+                NotificationChannel ring = new NotificationChannel(RING_CHANNEL_ID, "WaveLink Call Requests", NotificationManager.IMPORTANCE_HIGH);
+                ring.enableVibration(true);
+                nm.createNotificationChannel(ring);
+              }
+            }
+
+            public static void showCallRingNotification(Context ctx, String callerName, String channelCode) {
+              ensureNotificationChannels(ctx);
+              Intent openIntent = new Intent(ctx, MainActivity.class);
+              openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+              int piFlags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? (PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT) : PendingIntent.FLAG_UPDATE_CURRENT;
+              PendingIntent pi = PendingIntent.getActivity(ctx, 202, openIntent, piFlags);
+
+              Notification notif = new NotificationCompat.Builder(ctx, RING_CHANNEL_ID)
+                .setContentTitle("WaveLink · " + callerName)
+                .setContentText("Call Request: " + channelCode)
+                .setSmallIcon(android.R.drawable.ic_menu_call)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setAutoCancel(true)
+                .setFullScreenIntent(pi, true)
+                .setContentIntent(pi)
+                .build();
+
+              NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+              if (nm != null) nm.notify(202, notif);
+            }
 
             @Override
             public int onStartCommand(Intent intent, int flags, int startId) {
-              String ch = intent != null ? intent.getStringExtra("channel") : null;
-              if (ch == null || ch.isEmpty()) ch = "Active";
-              isRunning = true;
-              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                NotificationChannel nc = new NotificationChannel(CHANNEL_ID, "WaveLink Background", NotificationManager.IMPORTANCE_LOW);
-                NotificationManager nm = getSystemService(NotificationManager.class);
-                if (nm != null) nm.createNotificationChannel(nc);
+              if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+                userStoppedExplicitly = true;
+                stopSelf();
+                return START_NOT_STICKY;
               }
+              userStoppedExplicitly = false;
+              String ch = intent != null ? intent.getStringExtra("channel") : null;
+              if (ch == null || ch.isEmpty()) ch = "Standby";
+              isRunning = true;
+              ensureNotificationChannels(this);
+
+              int piFlags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? (PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT) : PendingIntent.FLAG_UPDATE_CURRENT;
               Intent openIntent = new Intent(this, MainActivity.class);
-              PendingIntent pi = PendingIntent.getActivity(this, 0, openIntent, PendingIntent.FLAG_IMMUTABLE);
+              openIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+              PendingIntent pi = PendingIntent.getActivity(this, 0, openIntent, piFlags);
+
+              Intent stopIntent = new Intent(this, KeepAliveService.class);
+              stopIntent.setAction(ACTION_STOP);
+              PendingIntent stopPi = PendingIntent.getService(this, 1, stopIntent, piFlags);
+
               Notification notif = new NotificationCompat.Builder(this, CHANNEL_ID)
                 .setContentTitle("WaveLink · " + ch)
-                .setContentText("Intercom active in background")
+                .setContentText("Connected & listening in background")
                 .setSmallIcon(android.R.drawable.ic_btn_speak_now)
                 .setOngoing(true)
                 .setContentIntent(pi)
+                .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Disconnect", stopPi)
                 .build();
+
               try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                   boolean hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
@@ -117,6 +185,7 @@ jobs:
               } catch (Exception e) {
                 startForeground(101, notif);
               }
+
               if (wakeLock == null) {
                 PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
                 if (pm != null) {
@@ -124,12 +193,69 @@ jobs:
                   wakeLock.acquire();
                 }
               }
+              if (wifiLock == null) {
+                WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                if (wm != null) {
+                  int mode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                  wifiLock = wm.createWifiLock(mode, "WaveLink::WifiLock");
+                  wifiLock.acquire();
+                }
+              }
+              startUdpListener();
               return START_STICKY;
+            }
+
+            private synchronized void startUdpListener() {
+              if (udpRunning) return;
+              udpRunning = true;
+              udpThread = new Thread(() -> {
+                try {
+                  udpSocket = new DatagramSocket(null);
+                  udpSocket.setReuseAddress(true);
+                  udpSocket.setBroadcast(true);
+                  udpSocket.bind(new InetSocketAddress(LAN_UDP_PORT));
+                  byte[] buf = new byte[8192];
+                  while (udpRunning) {
+                    DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+                    udpSocket.receive(pkt);
+                    String raw = new String(pkt.getData(), pkt.getOffset(), pkt.getLength(), StandardCharsets.UTF_8);
+                    MainActivity.deliverLanPacket(raw);
+                    try {
+                      JSONObject obj = new JSONObject(raw);
+                      if ("RING".equals(obj.optString("type")) && !MainActivity.isActivityInForeground) {
+                        showCallRingNotification(
+                          KeepAliveService.this,
+                          obj.optString("fromName", "Partner"),
+                          obj.optString("channelCode", "TOWER-01")
+                        );
+                      }
+                    } catch (Exception ignored) {}
+                  }
+                } catch (Exception ignored) {
+                } finally {
+                  udpRunning = false;
+                }
+              }, "WaveLink-UDP-Radar");
+              udpThread.setDaemon(true);
+              udpThread.start();
+            }
+
+            @Override
+            public void onTaskRemoved(Intent rootIntent) {
+              super.onTaskRemoved(rootIntent);
             }
 
             @Override
             public void onDestroy() {
               isRunning = false;
+              isCallConnected = false;
+              udpRunning = false;
+              if (udpSocket != null) {
+                try { udpSocket.close(); } catch (Exception ignored) {}
+                udpSocket = null;
+              }
+              if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+              wifiLock = null;
               if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
               wakeLock = null;
               super.onDestroy();
@@ -154,42 +280,103 @@ jobs:
           import android.os.Bundle;
           import android.os.Environment;
           import android.provider.MediaStore;
+          import android.provider.Settings;
           import android.util.Base64;
           import android.webkit.JavascriptInterface;
+          import androidx.activity.OnBackPressedCallback;
           import androidx.core.app.ActivityCompat;
           import androidx.core.content.ContextCompat;
           import com.getcapacitor.BridgeActivity;
           import java.io.File;
           import java.io.FileOutputStream;
           import java.io.OutputStream;
+          import java.net.DatagramPacket;
+          import java.net.DatagramSocket;
+          import java.net.InetAddress;
+          import java.net.InterfaceAddress;
+          import java.net.NetworkInterface;
+          import java.nio.charset.StandardCharsets;
           import java.util.ArrayList;
+          import java.util.Enumeration;
+          import org.json.JSONObject;
 
           public class MainActivity extends BridgeActivity {
+            public static volatile boolean isActivityInForeground = false;
+            private static volatile MainActivity activeInstance = null;
+
+            public static void deliverLanPacket(final String json) {
+              final MainActivity act = activeInstance;
+              if (act == null || act.getBridge() == null || act.getBridge().getWebView() == null) return;
+              act.runOnUiThread(() -> {
+                try {
+                  if (act.getBridge() != null && act.getBridge().getWebView() != null) {
+                    String js = "window.__wavelinkOnLanRadarPacket && window.__wavelinkOnLanRadarPacket(" + JSONObject.quote(json) + ");";
+                    act.getBridge().getWebView().evaluateJavascript(js, null);
+                  }
+                } catch (Exception ignored) {}
+              });
+            }
+
             @Override
             public void onCreate(Bundle savedInstanceState) {
               super.onCreate(savedInstanceState);
+              activeInstance = this;
               ArrayList<String> needed = new ArrayList<>();
               if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) needed.add(Manifest.permission.RECORD_AUDIO);
               if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) needed.add(Manifest.permission.CAMERA);
+              if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) needed.add(Manifest.permission.ACCESS_FINE_LOCATION);
               if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) needed.add(Manifest.permission.POST_NOTIFICATIONS);
               if (!needed.isEmpty()) ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), 1001);
               if (getBridge() != null && getBridge().getWebView() != null) {
                 getBridge().getWebView().addJavascriptInterface(new WaveLinkBridge(), "WaveLinkNative");
               }
+
+              // Keep LAN radar listening passively while app is open
+              Intent standbyIntent = new Intent(MainActivity.this, KeepAliveService.class);
+              standbyIntent.putExtra("channel", "Radar Standby");
+              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(standbyIntent);
+              else startService(standbyIntent);
+
+              getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+                @Override
+                public void handleOnBackPressed() {
+                  if (KeepAliveService.isCallConnected) {
+                    moveTaskToBack(true);
+                  } else {
+                    setEnabled(false);
+                    getOnBackPressedDispatcher().onBackPressed();
+                  }
+                }
+              });
+            }
+
+            @Override
+            public void onResume() {
+              super.onResume();
+              isActivityInForeground = true;
+              activeInstance = this;
             }
 
             @Override
             public void onPause() {
               super.onPause();
+              isActivityInForeground = false;
               if (KeepAliveService.isRunning && getBridge() != null && getBridge().getWebView() != null) {
                 getBridge().getWebView().onResume();
                 getBridge().getWebView().resumeTimers();
               }
             }
 
+            @Override
+            public void onDestroy() {
+              if (activeInstance == this) activeInstance = null;
+              super.onDestroy();
+            }
+
             public class WaveLinkBridge {
               @JavascriptInterface
               public void startBackgroundService(String channel) {
+                KeepAliveService.isCallConnected = true;
                 Intent i = new Intent(MainActivity.this, KeepAliveService.class);
                 i.putExtra("channel", channel);
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(i);
@@ -198,7 +385,58 @@ jobs:
 
               @JavascriptInterface
               public void stopBackgroundService() {
+                KeepAliveService.isCallConnected = false;
+                KeepAliveService.userStoppedExplicitly = true;
                 stopService(new Intent(MainActivity.this, KeepAliveService.class));
+              }
+
+              @JavascriptInterface
+              public void openWifiSettings() {
+                runOnUiThread(() -> {
+                  try {
+                    Intent i = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                      ? new Intent(Settings.Panel.ACTION_WIFI)
+                      : new Intent(Settings.ACTION_WIFI_SETTINGS);
+                    startActivity(i);
+                  } catch (Exception e) {
+                    try {
+                      startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS));
+                    } catch (Exception ignored) {}
+                  }
+                });
+              }
+
+              @JavascriptInterface
+              public void broadcastLanRadar(final String json) {
+                new Thread(() -> {
+                  try (DatagramSocket sock = new DatagramSocket()) {
+                    sock.setBroadcast(true);
+                    byte[] data = json.getBytes(StandardCharsets.UTF_8);
+                    try {
+                      sock.send(new DatagramPacket(data, data.length, InetAddress.getByName("255.255.255.255"), KeepAliveService.LAN_UDP_PORT));
+                    } catch (Exception ignored) {}
+                    Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+                    if (ifaces != null) {
+                      while (ifaces.hasMoreElements()) {
+                        NetworkInterface nif = ifaces.nextElement();
+                        if (nif.isLoopback() || !nif.isUp()) continue;
+                        for (InterfaceAddress ia : nif.getInterfaceAddresses()) {
+                          InetAddress bcast = ia.getBroadcast();
+                          if (bcast != null) {
+                            try {
+                              sock.send(new DatagramPacket(data, data.length, bcast, KeepAliveService.LAN_UDP_PORT));
+                            } catch (Exception ignored) {}
+                          }
+                        }
+                      }
+                    }
+                  } catch (Exception ignored) {}
+                }, "WaveLink-UDP-Send").start();
+              }
+
+              @JavascriptInterface
+              public void showCallNotification(String callerName, String channelCode) {
+                KeepAliveService.showCallRingNotification(MainActivity.this, callerName, channelCode);
               }
 
               @JavascriptInterface
