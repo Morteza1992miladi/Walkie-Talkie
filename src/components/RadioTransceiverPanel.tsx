@@ -34,6 +34,7 @@ import {
 import type {
   AudioQuality,
   AudioSettings,
+  CameraResolutionPreset,
   CameraSettings,
   LensMode,
   PeerInfo,
@@ -49,6 +50,11 @@ import {
   compressFileToDataUrl,
   compressVideoFrameToDataUrl,
 } from '../utils/imageCompress';
+import {
+  acquireHardwareLensStream,
+  applyLiveLensConstraints,
+  getDesiredResolution,
+} from '../utils/cameraLens';
 
 interface RadioTransceiverPanelProps {
   t: TranslationDict;
@@ -216,6 +222,15 @@ export function RadioTransceiverPanel({
   const [recordSeconds, setRecordSeconds] = useState(0);
   const [quickCaption, setQuickCaption] = useState('');
   const [hardwareZoomSupported, setHardwareZoomSupported] = useState(false);
+  const [camResolutionInfo, setCamResolutionInfo] = useState<{ width: number; height: number } | null>(null);
+  const [camActiveLabel, setCamActiveLabel] = useState('');
+  const [camZoomRange, setCamZoomRange] = useState<{ min: number; max: number; applied: number }>({
+    min: 1,
+    max: 5,
+    applied: 1,
+  });
+  const [rearCameras, setRearCameras] = useState<MediaDeviceInfo[]>([]);
+  const [activeDeviceId, setActiveDeviceId] = useState('');
 
   const quickPhotoInputRef = useRef<HTMLInputElement | null>(null);
   const quickVideoInputRef = useRef<HTMLInputElement | null>(null);
@@ -245,10 +260,13 @@ export function RadioTransceiverPanel({
       return Math.max(2.2, cameraSettings.zoomLevel);
     }
     if (cameraSettings.lensMode === 'wide') {
-      return 1.0;
+      return camZoomRange.min < 0.99 ? camZoomRange.min : 1.0;
     }
     return cameraSettings.zoomLevel;
-  }, [cameraSettings.lensMode, cameraSettings.zoomLevel]);
+  }, [camZoomRange.min, cameraSettings.lensMode, cameraSettings.zoomLevel]);
+
+  const activeResolutionPreset: CameraResolutionPreset =
+    cameraSettings.resolutionPreset ?? (cameraSettings.highResVideo ? '1080p' : 'auto');
 
   const revokeVideoPreview = useCallback(() => {
     if (capturedVideoUrlRef.current) {
@@ -288,6 +306,8 @@ export function RadioTransceiverPanel({
       camVideoRef.current.srcObject = null;
     }
     setHardwareZoomSupported(false);
+    setCamResolutionInfo(null);
+    setCamActiveLabel('');
     setCameraStreamActive(false);
   }, []);
 
@@ -300,78 +320,13 @@ export function RadioTransceiverPanel({
     setCameraModalOpen(false);
   }, [revokeVideoPreview, stopCameraTracks]);
 
-  const applyTrackLensControls = useCallback(
-    async (track: MediaStreamTrack, zoomVal: number, lensMode: LensMode, torchOn: boolean) => {
-      try {
-        const caps = (track.getCapabilities?.() ?? {}) as Record<string, unknown>;
-        const advanced: Record<string, unknown> = {};
-
-        if (caps.zoom && typeof caps.zoom === 'object') {
-          const z = caps.zoom as { min?: number; max?: number };
-          const minZ = typeof z.min === 'number' ? z.min : 1;
-          const maxZ = typeof z.max === 'number' ? z.max : 1;
-          advanced.zoom = Math.max(minZ, Math.min(maxZ, zoomVal));
-          setHardwareZoomSupported(maxZ >= 1.5);
-        } else {
-          setHardwareZoomSupported(false);
-        }
-
-        if (Array.isArray(caps.focusMode)) {
-          if (lensMode === 'macro' && caps.focusMode.includes('manual')) {
-            advanced.focusMode = 'manual';
-            if (caps.focusDistance && typeof caps.focusDistance === 'object') {
-              const fd = caps.focusDistance as { min?: number };
-              if (typeof fd.min === 'number') {
-                advanced.focusDistance = fd.min;
-              }
-            }
-          } else if (caps.focusMode.includes('continuous')) {
-            advanced.focusMode = 'continuous';
-          }
-        }
-
-        if (caps.torch) {
-          advanced.torch = torchOn;
-        }
-
-        if (Object.keys(advanced).length > 0) {
-          await track.applyConstraints({
-            advanced: [advanced as MediaTrackConstraintSet],
-          });
-        }
-      } catch {
-        setHardwareZoomSupported(false);
-      }
-    },
-    [],
-  );
-
-  const pickDeviceIdForLens = async (
-    facing: 'environment' | 'user',
-    lensMode: LensMode,
-  ): Promise<string | undefined> => {
-    if (facing !== 'environment' || !navigator.mediaDevices?.enumerateDevices) {
-      return undefined;
-    }
-    try {
-      const devices = await navigator.mediaDevices.enumerateDevices();
-      const videoInputs = devices.filter((d) => d.kind === 'videoinput');
-      if (lensMode === 'wide') {
-        const ultra = videoInputs.find((d) => /ultra|wide|0\.5|0\.6/i.test(d.label));
-        if (ultra) return ultra.deviceId;
-      }
-      if (lensMode === 'macro') {
-        const macro = videoInputs.find((d) => /macro|close/i.test(d.label));
-        if (macro) return macro.deviceId;
-      }
-    } catch {
-      // ignore
-    }
-    return undefined;
-  };
-
   const startCameraStream = useCallback(
-    async (facing: 'environment' | 'user', lensOverride?: LensMode) => {
+    async (
+      facing: 'environment' | 'user',
+      lensOverride?: LensMode,
+      resOverride?: CameraResolutionPreset,
+      deviceIdOverride?: string,
+    ) => {
       stopCameraTracks();
       setCameraModalOpen(true);
       setCameraError(null);
@@ -379,56 +334,52 @@ export function RadioTransceiverPanel({
       revokeVideoPreview();
 
       const activeLens = lensOverride ?? cameraSettings.lensMode;
-      const targetDeviceId = await pickDeviceIdForLens(facing, activeLens);
-      const videoConstraints: MediaTrackConstraints = targetDeviceId
-        ? { deviceId: { exact: targetDeviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } }
-        : { facingMode: { ideal: facing }, width: { ideal: 1920 }, height: { ideal: 1080 } };
+      const activeRes = resOverride ?? activeResolutionPreset;
+      const customId =
+        deviceIdOverride !== undefined
+          ? deviceIdOverride || undefined
+          : lensOverride
+            ? undefined
+            : cameraSettings.customRearDeviceId;
 
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: videoConstraints,
-          audio: false,
+        const res = await acquireHardwareLensStream({
+          facing,
+          lensMode: activeLens,
+          zoomLevel: cameraSettings.zoomLevel,
+          torchEnabled: cameraSettings.torchEnabled,
+          resolutionPreset: activeRes,
+          customRearDeviceId: customId,
+          purpose: 'capture',
+          withAudio: false,
         });
-        camStreamRef.current = stream;
+        camStreamRef.current = res.stream;
         setCameraStreamActive(true);
-        const track = stream.getVideoTracks()[0];
-        if (track) {
-          const z =
-            activeLens === 'macro'
-              ? Math.max(2.2, cameraSettings.zoomLevel)
-              : activeLens === 'wide'
-                ? 1.0
-                : cameraSettings.zoomLevel;
-          void applyTrackLensControls(track, z, activeLens, cameraSettings.torchEnabled);
-        }
+        setHardwareZoomSupported(res.hardwareZoomSupported);
+        setCamResolutionInfo({ width: res.actualWidth, height: res.actualHeight });
+        setCamActiveLabel(res.activeLabel);
+        setActiveDeviceId(res.activeDeviceId);
+        setRearCameras(res.rearCameras);
+        setCamZoomRange({
+          min: res.minZoom,
+          max: Math.max(res.maxZoom, 5),
+          applied: res.appliedZoom,
+        });
+
         requestAnimationFrame(() => {
           if (camVideoRef.current) {
-            camVideoRef.current.srcObject = stream;
+            camVideoRef.current.srcObject = res.stream;
             void camVideoRef.current.play().catch(() => {});
           }
         });
       } catch {
-        try {
-          const fallback = await navigator.mediaDevices.getUserMedia({
-            video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } },
-            audio: false,
-          });
-          camStreamRef.current = fallback;
-          setCameraStreamActive(true);
-          requestAnimationFrame(() => {
-            if (camVideoRef.current) {
-              camVideoRef.current.srcObject = fallback;
-              void camVideoRef.current.play().catch(() => {});
-            }
-          });
-        } catch {
-          setCameraError(t.media.cameraDenied);
-          setCameraStreamActive(false);
-        }
+        setCameraError(t.media.cameraDenied);
+        setCameraStreamActive(false);
       }
     },
     [
-      applyTrackLensControls,
+      activeResolutionPreset,
+      cameraSettings.customRearDeviceId,
       cameraSettings.lensMode,
       cameraSettings.torchEnabled,
       cameraSettings.zoomLevel,
@@ -442,15 +393,24 @@ export function RadioTransceiverPanel({
     if (!cameraModalOpen || !cameraStreamActive || !camStreamRef.current) return;
     const track = camStreamRef.current.getVideoTracks()[0];
     if (track) {
-      void applyTrackLensControls(
-        track,
-        effectiveZoom,
-        cameraSettings.lensMode,
-        cameraSettings.torchEnabled,
-      );
+      void applyLiveLensConstraints(track, {
+        lensMode: cameraSettings.lensMode,
+        zoomLevel: effectiveZoom,
+        torchEnabled: cameraSettings.torchEnabled,
+        resolutionPreset: activeResolutionPreset,
+        purpose: 'capture',
+      }).then((info) => {
+        setHardwareZoomSupported(info.hardwareZoomSupported);
+        setCamResolutionInfo({ width: info.actualWidth, height: info.actualHeight });
+        setCamZoomRange({
+          min: info.minZoom,
+          max: Math.max(info.maxZoom, 5),
+          applied: info.appliedZoom,
+        });
+      });
     }
   }, [
-    applyTrackLensControls,
+    activeResolutionPreset,
     cameraModalOpen,
     cameraStreamActive,
     cameraSettings.lensMode,
@@ -470,9 +430,9 @@ export function RadioTransceiverPanel({
 
   const handleToggleWideLens = () => {
     const nextLens: LensMode = cameraSettings.lensMode === 'wide' ? 'standard' : 'wide';
-    onUpdateCameraSettings({ lensMode: nextLens, zoomLevel: 1.0 });
+    onUpdateCameraSettings({ lensMode: nextLens, zoomLevel: 1.0, customRearDeviceId: undefined });
     if (cameraModalOpen && cameraStreamActive && !isRecordingVideo) {
-      void startCameraStream(cameraFacing, nextLens);
+      void startCameraStream(cameraFacing, nextLens, undefined, '');
     }
   };
 
@@ -481,10 +441,30 @@ export function RadioTransceiverPanel({
     onUpdateCameraSettings({
       lensMode: nextLens,
       zoomLevel: nextLens === 'macro' ? Math.max(2.2, cameraSettings.zoomLevel) : 1.0,
+      customRearDeviceId: undefined,
     });
     if (cameraModalOpen && cameraStreamActive && !isRecordingVideo) {
-      void startCameraStream(cameraFacing, nextLens);
+      void startCameraStream(cameraFacing, nextLens, undefined, '');
     }
+  };
+
+  const handleSelectResolutionPreset = (preset: CameraResolutionPreset) => {
+    onUpdateCameraSettings({
+      resolutionPreset: preset,
+      highResVideo: preset === '4k' || preset === '1080p',
+    });
+    if (cameraModalOpen && cameraStreamActive && !isRecordingVideo) {
+      void startCameraStream(cameraFacing, cameraSettings.lensMode, preset);
+    }
+  };
+
+  const handleCycleRearSensor = () => {
+    if (rearCameras.length < 2 || isRecordingVideo) return;
+    const currIdx = rearCameras.findIndex((c) => c.deviceId === activeDeviceId);
+    const nextIdx = (currIdx + 1) % rearCameras.length;
+    const nextId = rearCameras[nextIdx].deviceId;
+    onUpdateCameraSettings({ customRearDeviceId: nextId });
+    void startCameraStream('environment', cameraSettings.lensMode, activeResolutionPreset, nextId);
   };
 
   const handleFlipQuickCamera = () => {
@@ -499,10 +479,11 @@ export function RadioTransceiverPanel({
     if (!camVideoRef.current) return;
     try {
       const digitalCropZoom = hardwareZoomSupported ? 1 : effectiveZoom;
+      const desired = getDesiredResolution(activeResolutionPreset, 'capture');
       const dataUrl = await compressVideoFrameToDataUrl(
         camVideoRef.current,
-        1920,
-        0.9,
+        desired.maxCaptureDim,
+        0.92,
         digitalCropZoom,
       );
       setCapturedPhoto(dataUrl);
@@ -516,22 +497,28 @@ export function RadioTransceiverPanel({
   const handleStartQuickVideoRecording = async () => {
     setCameraError(null);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: { ideal: cameraFacing },
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
-          frameRate: { ideal: 30 },
-        },
-        audio: true,
+      const res = await acquireHardwareLensStream({
+        facing: cameraFacing,
+        lensMode: cameraSettings.lensMode,
+        zoomLevel: cameraSettings.zoomLevel,
+        torchEnabled: cameraSettings.torchEnabled,
+        resolutionPreset: activeResolutionPreset,
+        customRearDeviceId: cameraSettings.customRearDeviceId,
+        purpose: 'capture',
+        withAudio: true,
       });
       if (camStreamRef.current) {
         for (const tr of camStreamRef.current.getTracks()) tr.stop();
       }
-      camStreamRef.current = stream;
+      camStreamRef.current = res.stream;
       setCameraStreamActive(true);
+      setHardwareZoomSupported(res.hardwareZoomSupported);
+      setCamResolutionInfo({ width: res.actualWidth, height: res.actualHeight });
+      setCamActiveLabel(res.activeLabel);
+      setActiveDeviceId(res.activeDeviceId);
+      setRearCameras(res.rearCameras);
       if (camVideoRef.current) {
-        camVideoRef.current.srcObject = stream;
+        camVideoRef.current.srcObject = res.stream;
         void camVideoRef.current.play().catch(() => {});
       }
 
@@ -541,10 +528,15 @@ export function RadioTransceiverPanel({
         : MediaRecorder.isTypeSupported('video/webm')
           ? 'video/webm'
           : '';
-      const bps = cameraSettings.highResVideo ? 2_500_000 : 1_600_000;
+      const bps =
+        activeResolutionPreset === '4k'
+          ? 6_000_000
+          : activeResolutionPreset === '1080p' || cameraSettings.highResVideo
+            ? 3_200_000
+            : 1_800_000;
       const recorder = mimeType
-        ? new MediaRecorder(stream, { mimeType, videoBitsPerSecond: bps })
-        : new MediaRecorder(stream, { videoBitsPerSecond: bps });
+        ? new MediaRecorder(res.stream, { mimeType, videoBitsPerSecond: bps })
+        : new MediaRecorder(res.stream, { videoBitsPerSecond: bps });
       camRecorderRef.current = recorder;
 
       recorder.ondataavailable = (ev) => {
@@ -921,6 +913,7 @@ export function RadioTransceiverPanel({
           trustedContacts={trustedContacts}
           channelCode={inputChannel || channelCode}
           passcode={inputPass || passcode}
+          connectError={connectError}
           onConnect={onConnect}
           onConnectTrusted={onConnectTrusted}
           onRemoveTrusted={onRemoveTrusted}
@@ -973,6 +966,20 @@ export function RadioTransceiverPanel({
                     <ZoomIn className="w-3 h-3" />
                     <span>{mobileCopy.lensMacro}</span>
                   </button>
+                  {(['720p', '1080p', '4k'] as CameraResolutionPreset[]).map((resKey) => (
+                    <button
+                      key={resKey}
+                      type="button"
+                      onClick={() => handleSelectResolutionPreset(resKey)}
+                      className={`min-h-[34px] px-2 rounded-lg text-[10px] font-mono font-bold transition-colors ${
+                        activeResolutionPreset === resKey
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-slate-800 hover:bg-slate-700 text-slate-300'
+                      }`}
+                    >
+                      {resKey.toUpperCase()}
+                    </button>
+                  ))}
                   <button
                     type="button"
                     onClick={() => void onFlipCallCamera()}
@@ -1531,11 +1538,18 @@ export function RadioTransceiverPanel({
         <div className="fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5">
           <div className="w-full max-w-lg bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 p-4 flex flex-col gap-3 max-h-[92vh] overflow-y-auto">
             <div className="flex items-center justify-between gap-2">
-              <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-                <Camera className="w-4 h-4 text-orange-600" />
-                <span>{t.media.liveCamera}</span>
-              </h3>
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-2 min-w-0">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2 shrink-0">
+                  <Camera className="w-4 h-4 text-orange-600" />
+                  <span>{t.media.liveCamera}</span>
+                </h3>
+                {camResolutionInfo ? (
+                  <span className="font-mono text-[11px] font-bold text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 px-2 py-0.5 rounded-md truncate">
+                    {camResolutionInfo.width}×{camResolutionInfo.height} · {camZoomRange.applied.toFixed(1)}x
+                  </span>
+                ) : null}
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
                 {cameraStreamActive ? (
                   <>
                     <button
@@ -1551,6 +1565,18 @@ export function RadioTransceiverPanel({
                     >
                       <Flashlight className="w-4 h-4" />
                     </button>
+                    {!isRecordingVideo && cameraFacing === 'environment' && rearCameras.length > 1 ? (
+                      <button
+                        type="button"
+                        onClick={handleCycleRearSensor}
+                        className="min-h-[38px] px-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-[11px] font-bold whitespace-nowrap"
+                        title={camActiveLabel || 'Rear Sensor'}
+                      >
+                        {t.dir === 'rtl'
+                          ? `لنز (${rearCameras.findIndex((c) => c.deviceId === activeDeviceId) + 1}/${rearCameras.length})`
+                          : `Lens (${rearCameras.findIndex((c) => c.deviceId === activeDeviceId) + 1}/${rearCameras.length})`}
+                      </button>
+                    ) : null}
                     {!isRecordingVideo ? (
                       <button
                         type="button"
@@ -1588,9 +1614,13 @@ export function RadioTransceiverPanel({
                   onClick={() => {
                     const nextZoom =
                       lensKey === 'macro' ? Math.max(2.2, cameraSettings.zoomLevel) : 1.0;
-                    onUpdateCameraSettings({ lensMode: lensKey, zoomLevel: nextZoom });
+                    onUpdateCameraSettings({
+                      lensMode: lensKey,
+                      zoomLevel: nextZoom,
+                      customRearDeviceId: undefined,
+                    });
                     if (cameraStreamActive && !isRecordingVideo) {
-                      void startCameraStream(cameraFacing, lensKey);
+                      void startCameraStream(cameraFacing, lensKey, activeResolutionPreset, '');
                     }
                   }}
                   className={`min-h-[38px] px-2 rounded-lg text-xs font-bold whitespace-nowrap transition-all ${
@@ -1604,6 +1634,25 @@ export function RadioTransceiverPanel({
               ))}
             </div>
 
+            {/* Real Resolution Switcher: 720p / 1080p / 4K */}
+            <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-slate-800">
+              {(['720p', '1080p', '4k'] as CameraResolutionPreset[]).map((resKey) => (
+                <button
+                  key={resKey}
+                  type="button"
+                  disabled={isRecordingVideo}
+                  onClick={() => handleSelectResolutionPreset(resKey)}
+                  className={`min-h-[34px] px-2 rounded-lg font-mono text-xs font-bold whitespace-nowrap transition-all ${
+                    activeResolutionPreset === resKey
+                      ? 'bg-slate-900 dark:bg-emerald-600 text-white shadow-sm'
+                      : 'text-slate-700 dark:text-slate-300'
+                  }`}
+                >
+                  {resKey === '4k' ? '4K UHD' : resKey === '1080p' ? '1080p FHD' : '720p HD'}
+                </button>
+              ))}
+            </div>
+
             {(cameraSettings.lensMode === 'macro' || cameraStreamActive) ? (
               <div className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
                 <span className="text-xs font-semibold text-slate-600 dark:text-slate-300 whitespace-nowrap">
@@ -1611,11 +1660,16 @@ export function RadioTransceiverPanel({
                 </span>
                 <input
                   type="range"
-                  min={1.0}
-                  max={5.0}
-                  step={0.2}
+                  min={camZoomRange.min}
+                  max={Math.min(8.0, Math.max(5.0, camZoomRange.max))}
+                  step={0.1}
                   value={effectiveZoom}
-                  onChange={(e) => onUpdateCameraSettings({ zoomLevel: Number(e.target.value) })}
+                  onChange={(e) =>
+                    onUpdateCameraSettings({
+                      lensMode: Number(e.target.value) < 0.99 ? 'wide' : cameraSettings.lensMode,
+                      zoomLevel: Number(e.target.value),
+                    })
+                  }
                   className="flex-1 accent-orange-600"
                 />
                 <span className="font-mono text-xs font-bold text-orange-600 w-10 text-end tabular-nums">
@@ -1645,6 +1699,11 @@ export function RadioTransceiverPanel({
                     className="w-full max-h-[300px] object-cover block transition-transform duration-150"
                   />
                 </div>
+                {camActiveLabel ? (
+                  <div className="absolute top-3 end-3 px-2 py-0.5 rounded-md bg-black/65 text-[10px] font-mono text-slate-200 max-w-[160px] truncate">
+                    {camActiveLabel}
+                  </div>
+                ) : null}
                 {isRecordingVideo ? (
                   <div className="absolute top-3 start-3 px-2.5 py-1 rounded-lg bg-red-600 text-white font-mono text-xs font-bold flex items-center gap-1.5 tabular-nums">
                     <span className="w-2 h-2 rounded-full bg-white animate-pulse" />

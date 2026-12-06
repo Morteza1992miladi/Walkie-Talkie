@@ -44,11 +44,15 @@ export type AudioQuality = 'standard' | 'high' | 'ultra';
 
 export type LensMode = 'wide' | 'standard' | 'macro';
 
+export type CameraResolutionPreset = 'auto' | '4k' | '1080p' | '720p';
+
 export interface CameraSettings {
   lensMode: LensMode;
   zoomLevel: number; // 1.0 to 5.0 (for macro/magnifier)
   torchEnabled: boolean;
   highResVideo: boolean;
+  resolutionPreset?: CameraResolutionPreset;
+  customRearDeviceId?: string;
 }
 
 export interface PeerInfo {

@@ -4,6 +4,8 @@ import {
   BellRing,
   Check,
   Copy,
+  Eye,
+  EyeOff,
   Globe,
   Lock,
   QrCode,
@@ -29,6 +31,7 @@ interface RadarPanelProps {
   trustedContacts: TrustedContact[];
   channelCode: string;
   passcode: string;
+  connectError?: string | null;
   onConnect: (code: string, pass: string, targetMode: TransportMode) => Promise<boolean>;
   onConnectTrusted: (contact: TrustedContact) => Promise<boolean>;
   onRemoveTrusted: (id: string) => void;
@@ -59,6 +62,7 @@ export function RadarPanel({
   trustedContacts,
   channelCode,
   passcode,
+  connectError,
   onConnect,
   onConnectTrusted,
   onRemoveTrusted,
@@ -75,7 +79,10 @@ export function RadarPanel({
   onCloseOfflineDirect,
 }: RadarPanelProps) {
   const [selectedPeer, setSelectedPeer] = useState<RadarPeer | null>(null);
-  const [pairPasscode, setPairPasscode] = useState(passcode || '');
+  const [selectedChannel, setSelectedChannel] = useState(channelCode || 'TOWER-01');
+  const [pairPasscode, setPairPasscode] = useState('');
+  const [showPairPass, setShowPairPass] = useState(false);
+  const [localPairError, setLocalPairError] = useState<string | null>(null);
   const [ringSentId, setRingSentId] = useState<string | null>(null);
   const [showQrFallback, setShowQrFallback] = useState(false);
 
@@ -87,6 +94,8 @@ export function RadarPanel({
   const scanVideoRef = useRef<HTMLVideoElement | null>(null);
   const scanStreamRef = useRef<MediaStream | null>(null);
   const scanRafRef = useRef<number | null>(null);
+  const selectionCardRef = useRef<HTMLFormElement | null>(null);
+  const pairInputRef = useRef<HTMLInputElement | null>(null);
 
   const stopQrScanner = useCallback(() => {
     if (scanRafRef.current !== null) {
@@ -218,33 +227,53 @@ export function RadarPanel({
   };
 
   const findTrustedForRadar = (peer: RadarPeer): TrustedContact | undefined => {
-    return trustedContacts.find(
-      (c) =>
-        c.radarId === peer.radarId ||
-        c.deviceName.trim().toLowerCase() === peer.deviceName.trim().toLowerCase(),
-    );
+    const genericDefaults = new Set(['دکل ۱ - تکنسین', 'tower 1 - tech', '']);
+    return trustedContacts.find((c) => {
+      if (c.radarId && peer.radarId) {
+        return c.radarId === peer.radarId;
+      }
+      const normA = c.deviceName.trim().toLowerCase();
+      const normB = peer.deviceName.trim().toLowerCase();
+      return !genericDefaults.has(normA) && normA === normB;
+    });
   };
 
-  const handleRadarPeerTap = async (peer: RadarPeer) => {
+  const handleRadarPeerTap = (peer: RadarPeer) => {
     const trusted = findTrustedForRadar(peer);
-    if (trusted) {
-      await onConnectTrusted(trusted);
-      return;
-    }
     setSelectedPeer(peer);
-    if (!pairPasscode && passcode) setPairPasscode(passcode);
+    setSelectedChannel((peer.channelHint || trusted?.channelCode || channelCode || 'TOWER-01').toUpperCase());
+    setLocalPairError(null);
+    setPairPasscode('');
+    requestAnimationFrame(() => {
+      selectionCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      if (!trusted) {
+        pairInputRef.current?.focus();
+      }
+    });
   };
 
   const handlePairNewPeerSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedPeer) return;
-    const ch = selectedPeer.channelHint || channelCode || 'TOWER-01';
-    if (pairPasscode.length < 4) return;
-    const ok = await onConnect(ch, pairPasscode, selectedPeer.mode);
+    setLocalPairError(null);
+    const ch = (selectedChannel || selectedPeer.channelHint || channelCode || 'TOWER-01')
+      .trim()
+      .toUpperCase();
+    if (pairPasscode.trim().length < 4) {
+      setLocalPairError(t.errors.INVALID_PASSCODE);
+      return;
+    }
+    const targetMode = selectedPeer.source === 'lan-udp' ? 'hotspot' : selectedPeer.mode || mode;
+    const ok = await onConnect(ch, pairPasscode.trim(), targetMode);
     if (ok) {
       setSelectedPeer(null);
     }
   };
+
+  const selectedTrusted = selectedPeer ? findTrustedForRadar(selectedPeer) : undefined;
+  const activeErrorMsg =
+    localPairError ||
+    (connectError ? t.errors[connectError as keyof typeof t.errors] ?? t.errors.GENERIC : null);
 
   return (
     <section className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 flex flex-col gap-3.5">
@@ -265,6 +294,12 @@ export function RadarPanel({
           <span>{mobileCopy.radarOpenWifiBtn}</span>
         </button>
       </div>
+
+      {mode === 'hotspot' ? (
+        <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/70 rounded-xl px-3 py-2 border border-slate-200 dark:border-slate-700">
+          {mobileCopy.hotspotOfflineHint}
+        </p>
+      ) : null}
 
       {/* ShareIt-Style Live Visual Radar Dish */}
       <div className="relative rounded-2xl bg-slate-950 border border-slate-800 py-5 px-3 flex flex-col items-center justify-center overflow-hidden">
@@ -294,19 +329,22 @@ export function RadarPanel({
             const x = Math.round(Math.cos(angle) * radius);
             const y = Math.round(Math.sin(angle) * radius);
             const trusted = Boolean(findTrustedForRadar(peer));
+            const isSelected = selectedPeer?.radarId === peer.radarId;
             return (
               <button
                 key={peer.radarId}
                 type="button"
-                onClick={() => void handleRadarPeerTap(peer)}
+                onClick={() => handleRadarPeerTap(peer)}
                 style={{ transform: `translate(${x}px, ${y}px)` }}
-                className="absolute z-20 flex flex-col items-center gap-0.5 group focus:outline-none"
+                className="absolute z-20 flex flex-col items-center gap-0.5 group focus:outline-none touch-manipulation"
               >
                 <div
-                  className={`w-11 h-11 rounded-full overflow-hidden border-2 flex items-center justify-center shadow-md transition-transform group-hover:scale-110 ${
-                    trusted
-                      ? 'border-emerald-400 bg-emerald-950 text-emerald-300'
-                      : 'border-orange-400 bg-slate-800 text-white'
+                  className={`w-12 h-12 rounded-full overflow-hidden border-2 flex items-center justify-center shadow-md transition-transform group-hover:scale-110 active:scale-95 ${
+                    isSelected
+                      ? 'border-white ring-2 ring-orange-500 scale-110 bg-orange-600 text-white'
+                      : trusted
+                        ? 'border-emerald-400 bg-emerald-950 text-emerald-300'
+                        : 'border-orange-400 bg-slate-800 text-white'
                   }`}
                 >
                   {peer.avatarDataUrl ? (
@@ -315,7 +353,11 @@ export function RadarPanel({
                     <User className="w-5 h-5" />
                   )}
                 </div>
-                <span className="max-w-[82px] truncate text-[10px] font-bold text-white bg-black/70 px-1.5 py-0.5 rounded">
+                <span
+                  className={`max-w-[88px] truncate text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                    isSelected ? 'bg-orange-600 text-white' : 'text-white bg-black/75'
+                  }`}
+                >
                   {peer.deviceName}
                 </span>
               </button>
@@ -328,35 +370,90 @@ export function RadarPanel({
         </p>
       </div>
 
-      {/* Inline Pair Prompt when tapping a new (untrusted) radar device */}
+      {/* Interactive Selection Card: Always appears when tapping ANY Radar device */}
       {selectedPeer ? (
         <form
+          ref={selectionCardRef}
           onSubmit={handlePairNewPeerSubmit}
-          className="rounded-xl bg-orange-50 dark:bg-orange-950/30 border border-orange-200 dark:border-orange-900 p-3 flex flex-col gap-2"
+          className="rounded-xl bg-orange-50 dark:bg-orange-950/30 border-2 border-orange-400 dark:border-orange-700 p-3.5 flex flex-col gap-2.5"
         >
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-slate-900 dark:text-slate-100">
-              {selectedPeer.deviceName}
-            </span>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              {selectedPeer.avatarDataUrl ? (
+                <img
+                  src={selectedPeer.avatarDataUrl}
+                  alt={selectedPeer.deviceName}
+                  className="w-8 h-8 rounded-full object-cover border border-orange-300 shrink-0"
+                />
+              ) : (
+                <div className="w-8 h-8 rounded-full bg-orange-600 text-white flex items-center justify-center shrink-0">
+                  <User className="w-4 h-4" />
+                </div>
+              )}
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                  {selectedPeer.deviceName}
+                </div>
+                <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                  {selectedPeer.source === 'lan-udp' ? 'Wi-Fi / Hotspot' : 'Internet'}
+                </div>
+              </div>
+            </div>
             <button
               type="button"
               onClick={() => setSelectedPeer(null)}
-              className="p-1 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+              className="min-h-[34px] min-w-[34px] rounded-lg flex items-center justify-center text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
-          <p className="text-[11px] text-slate-600 dark:text-slate-300">{mobileCopy.radarEnterPassOnce}</p>
-          <div className="flex items-center gap-2">
+
+          {selectedTrusted ? (
+            <button
+              type="button"
+              onClick={() => void onConnectTrusted(selectedTrusted)}
+              className="w-full min-h-[42px] px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center justify-center gap-1.5"
+            >
+              <UserCheck className="w-4 h-4" />
+              <span>{mobileCopy.radarReconnectNoPass}</span>
+            </button>
+          ) : null}
+
+          <p className="text-[11px] text-slate-700 dark:text-slate-200 font-medium">
+            {mobileCopy.radarEnterPassOnce}
+          </p>
+
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
             <input
-              type="password"
-              value={pairPasscode}
-              onChange={(e) => setPairPasscode(e.target.value)}
-              placeholder={t.connection.passcodePlaceholder}
+              type="text"
+              value={selectedChannel}
+              onChange={(e) => setSelectedChannel(e.target.value.toUpperCase())}
+              placeholder={t.connection.channelPlaceholder}
               required
-              minLength={4}
-              className="flex-1 min-h-[42px] px-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono text-xs"
+              className="sm:w-32 min-h-[42px] px-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono text-xs font-bold text-slate-900 dark:text-slate-100"
             />
+            <div className="relative flex-1 flex items-center">
+              <input
+                ref={pairInputRef}
+                type={showPairPass ? 'text' : 'password'}
+                value={pairPasscode}
+                onChange={(e) => {
+                  setLocalPairError(null);
+                  setPairPasscode(e.target.value);
+                }}
+                placeholder={t.connection.passcodePlaceholder}
+                required
+                minLength={4}
+                className="w-full min-h-[42px] px-3 pe-10 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono text-xs text-slate-900 dark:text-slate-100"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPairPass((v) => !v)}
+                className="absolute end-1 min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+              >
+                {showPairPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
             <button
               type="submit"
               className="min-h-[42px] px-4 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs font-bold whitespace-nowrap"
@@ -364,18 +461,32 @@ export function RadarPanel({
               {mobileCopy.radarPairConnectBtn}
             </button>
           </div>
+
+          {activeErrorMsg ? (
+            <p className="text-xs font-semibold text-red-600 dark:text-red-400">{activeErrorMsg}</p>
+          ) : null}
         </form>
       ) : null}
 
-      {/* Discovered Live Radar List (with Ring / Pair buttons) */}
+      {/* Discovered Live Radar List (Tap device to select & enter passcode) */}
       {radarPeers.length > 0 ? (
         <div className="divide-y divide-slate-100 dark:divide-slate-800">
           {radarPeers.map((peer) => {
             const trusted = findTrustedForRadar(peer);
             const isRinging = ringSentId === peer.radarId;
+            const isSelected = selectedPeer?.radarId === peer.radarId;
             return (
-              <div key={peer.radarId} className="py-2.5 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5 min-w-0">
+              <div
+                key={peer.radarId}
+                className={`py-2.5 px-2 rounded-xl flex items-center justify-between gap-2 transition-colors ${
+                  isSelected ? 'bg-orange-50/80 dark:bg-orange-950/25' : ''
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => handleRadarPeerTap(peer)}
+                  className="flex items-center gap-2.5 min-w-0 flex-1 text-start"
+                >
                   {peer.avatarDataUrl ? (
                     <img
                       src={peer.avatarDataUrl}
@@ -396,7 +507,7 @@ export function RadarPanel({
                       {peer.channelHint ? ` · ${peer.channelHint}` : ''}
                     </div>
                   </div>
-                </div>
+                </button>
                 <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
@@ -416,8 +527,10 @@ export function RadarPanel({
                   </button>
                   <button
                     type="button"
-                    onClick={() => void handleRadarPeerTap(peer)}
-                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-[11px] font-bold flex items-center gap-1 whitespace-nowrap"
+                    onClick={() => handleRadarPeerTap(peer)}
+                    className={`min-h-[38px] px-3 py-1.5 rounded-xl text-white text-[11px] font-bold flex items-center gap-1 whitespace-nowrap ${
+                      isSelected ? 'bg-slate-900 dark:bg-orange-500' : 'bg-orange-600 hover:bg-orange-700'
+                    }`}
                   >
                     {trusted ? <UserCheck className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
                     <span>{trusted ? mobileCopy.radarReconnectNoPass : mobileCopy.radarPairConnectBtn}</span>

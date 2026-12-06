@@ -90,8 +90,14 @@ jobs:
           import androidx.core.content.ContextCompat;
           import java.net.DatagramPacket;
           import java.net.DatagramSocket;
+          import java.net.InetAddress;
           import java.net.InetSocketAddress;
+          import java.net.NetworkInterface;
           import java.nio.charset.StandardCharsets;
+          import java.util.Collections;
+          import java.util.Enumeration;
+          import java.util.HashSet;
+          import java.util.Set;
           import org.json.JSONObject;
 
           public class KeepAliveService extends Service {
@@ -99,15 +105,37 @@ jobs:
             public static volatile boolean isCallConnected = false;
             public static volatile boolean userStoppedExplicitly = false;
             public static final int LAN_UDP_PORT = 45678;
+            public static final Set<String> knownLanPeerIps = Collections.synchronizedSet(new HashSet<>());
             private static final String CHANNEL_ID = "wavelink_bg";
             private static final String RING_CHANNEL_ID = "wavelink_ring";
             public static final String ACTION_STOP = "com.wavelink.intercom.ACTION_STOP";
 
             private PowerManager.WakeLock wakeLock;
             private WifiManager.WifiLock wifiLock;
+            private WifiManager.MulticastLock multicastLock;
             private volatile boolean udpRunning = false;
             private Thread udpThread;
             private DatagramSocket udpSocket;
+
+            public static Set<String> getLocalIpv4Set() {
+              Set<String> locals = new HashSet<>();
+              try {
+                Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+                if (ifaces != null) {
+                  while (ifaces.hasMoreElements()) {
+                    NetworkInterface nif = ifaces.nextElement();
+                    Enumeration<InetAddress> addrs = nif.getInetAddresses();
+                    while (addrs.hasMoreElements()) {
+                      InetAddress a = addrs.nextElement();
+                      if (a != null && a.getHostAddress() != null && !a.getHostAddress().contains(":")) {
+                        locals.add(a.getHostAddress());
+                      }
+                    }
+                  }
+                }
+              } catch (Exception ignored) {}
+              return locals;
+            }
 
             public static void ensureNotificationChannels(Context ctx) {
               if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -193,12 +221,17 @@ jobs:
                   wakeLock.acquire();
                 }
               }
-              if (wifiLock == null) {
-                WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-                if (wm != null) {
+              WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+              if (wm != null) {
+                if (wifiLock == null) {
                   int mode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
                   wifiLock = wm.createWifiLock(mode, "WaveLink::WifiLock");
                   wifiLock.acquire();
+                }
+                if (multicastLock == null) {
+                  multicastLock = wm.createMulticastLock("WaveLink::Multicast");
+                  multicastLock.setReferenceCounted(false);
+                  multicastLock.acquire();
                 }
               }
               startUdpListener();
@@ -213,11 +246,18 @@ jobs:
                   udpSocket = new DatagramSocket(null);
                   udpSocket.setReuseAddress(true);
                   udpSocket.setBroadcast(true);
+                  udpSocket.setReceiveBufferSize(256 * 1024);
                   udpSocket.bind(new InetSocketAddress(LAN_UDP_PORT));
-                  byte[] buf = new byte[8192];
+                  byte[] buf = new byte[65507];
                   while (udpRunning) {
                     DatagramPacket pkt = new DatagramPacket(buf, buf.length);
                     udpSocket.receive(pkt);
+                    String senderIp = pkt.getAddress() != null ? pkt.getAddress().getHostAddress() : null;
+                    if (senderIp != null && !senderIp.contains(":") && !getLocalIpv4Set().contains(senderIp)) {
+                      knownLanPeerIps.add(senderIp);
+                    } else if (senderIp != null && getLocalIpv4Set().contains(senderIp)) {
+                      continue;
+                    }
                     String raw = new String(pkt.getData(), pkt.getOffset(), pkt.getLength(), StandardCharsets.UTF_8);
                     MainActivity.deliverLanPacket(raw);
                     try {
@@ -254,6 +294,8 @@ jobs:
                 try { udpSocket.close(); } catch (Exception ignored) {}
                 udpSocket = null;
               }
+              if (multicastLock != null && multicastLock.isHeld()) multicastLock.release();
+              multicastLock = null;
               if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
               wifiLock = null;
               if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
@@ -273,8 +315,13 @@ jobs:
 
           import android.Manifest;
           import android.content.ContentValues;
+          import android.content.Context;
           import android.content.Intent;
           import android.content.pm.PackageManager;
+          import android.graphics.SurfaceTexture;
+          import android.hardware.camera2.CameraCharacteristics;
+          import android.hardware.camera2.CameraManager;
+          import android.hardware.camera2.params.StreamConfigurationMap;
           import android.net.Uri;
           import android.os.Build;
           import android.os.Bundle;
@@ -282,6 +329,8 @@ jobs:
           import android.provider.MediaStore;
           import android.provider.Settings;
           import android.util.Base64;
+          import android.util.Range;
+          import android.util.Size;
           import android.webkit.JavascriptInterface;
           import androidx.activity.OnBackPressedCallback;
           import androidx.core.app.ActivityCompat;
@@ -298,6 +347,9 @@ jobs:
           import java.nio.charset.StandardCharsets;
           import java.util.ArrayList;
           import java.util.Enumeration;
+          import java.util.HashSet;
+          import java.util.Set;
+          import org.json.JSONArray;
           import org.json.JSONObject;
 
           public class MainActivity extends BridgeActivity {
@@ -412,9 +464,15 @@ jobs:
                   try (DatagramSocket sock = new DatagramSocket()) {
                     sock.setBroadcast(true);
                     byte[] data = json.getBytes(StandardCharsets.UTF_8);
-                    try {
-                      sock.send(new DatagramPacket(data, data.length, InetAddress.getByName("255.255.255.255"), KeepAliveService.LAN_UDP_PORT));
-                    } catch (Exception ignored) {}
+                    Set<String> targets = new HashSet<>();
+                    targets.add("255.255.255.255");
+                    targets.add("192.168.43.1");
+                    targets.add("192.168.137.1");
+                    targets.add("192.168.49.1");
+                    synchronized (KeepAliveService.knownLanPeerIps) {
+                      targets.addAll(KeepAliveService.knownLanPeerIps);
+                    }
+                    Set<String> locals = KeepAliveService.getLocalIpv4Set();
                     Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
                     if (ifaces != null) {
                       while (ifaces.hasMoreElements()) {
@@ -422,16 +480,135 @@ jobs:
                         if (nif.isLoopback() || !nif.isUp()) continue;
                         for (InterfaceAddress ia : nif.getInterfaceAddresses()) {
                           InetAddress bcast = ia.getBroadcast();
-                          if (bcast != null) {
-                            try {
-                              sock.send(new DatagramPacket(data, data.length, bcast, KeepAliveService.LAN_UDP_PORT));
-                            } catch (Exception ignored) {}
+                          if (bcast != null && bcast.getHostAddress() != null) {
+                            targets.add(bcast.getHostAddress());
+                          }
+                          InetAddress local = ia.getAddress();
+                          if (local != null && local.getHostAddress() != null && !local.getHostAddress().contains(":")) {
+                            String ip = local.getHostAddress();
+                            int lastDot = ip.lastIndexOf('.');
+                            if (lastDot > 0) {
+                              targets.add(ip.substring(0, lastDot) + ".1");
+                              targets.add(ip.substring(0, lastDot) + ".255");
+                            }
                           }
                         }
                       }
                     }
+                    targets.removeAll(locals);
+                    for (String host : targets) {
+                      try {
+                        sock.send(new DatagramPacket(data, data.length, InetAddress.getByName(host), KeepAliveService.LAN_UDP_PORT));
+                      } catch (Exception ignored) {}
+                    }
                   } catch (Exception ignored) {}
                 }, "WaveLink-UDP-Send").start();
+              }
+
+              @JavascriptInterface
+              public String getCameraLensMap() {
+                try {
+                  CameraManager cm = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
+                  if (cm == null) return "{}";
+                  JSONArray arr = new JSONArray();
+                  String standardId = null;
+                  String wideId = null;
+                  String macroId = null;
+                  int bestStandardArea = -1;
+                  float minWideFocal = Float.MAX_VALUE;
+                  float maxMacroDiopter = 0f;
+
+                  for (String id : cm.getCameraIdList()) {
+                    CameraCharacteristics cc = cm.getCameraCharacteristics(id);
+                    Integer facing = cc.get(CameraCharacteristics.LENS_FACING);
+                    if (facing == null || facing != CameraCharacteristics.LENS_FACING_BACK) continue;
+
+                    float[] focals = cc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+                    float focal = (focals != null && focals.length > 0) ? focals[0] : 4.0f;
+                    Float minFocusObj = cc.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+                    float minFocus = minFocusObj != null ? minFocusObj : 0f;
+
+                    int maxW = 1920, maxH = 1080;
+                    StreamConfigurationMap scm = cc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+                    if (scm != null) {
+                      Size[] sizes = scm.getOutputSizes(SurfaceTexture.class);
+                      if (sizes != null) {
+                        for (Size s : sizes) {
+                          if (s.getWidth() * s.getHeight() > maxW * maxH) {
+                            maxW = s.getWidth();
+                            maxH = s.getHeight();
+                          }
+                        }
+                      }
+                    }
+
+                    float minZ = 1.0f, maxZ = 1.0f;
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                      Range<Float> zRange = cc.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+                      if (zRange != null) {
+                        minZ = zRange.getLower();
+                        maxZ = zRange.getUpper();
+                      }
+                    }
+
+                    JSONObject item = new JSONObject();
+                    item.put("id", id);
+                    item.put("focalLength", focal);
+                    item.put("minFocusDistance", minFocus);
+                    item.put("maxWidth", maxW);
+                    item.put("maxHeight", maxH);
+                    item.put("minZoom", minZ);
+                    item.put("maxZoom", maxZ);
+                    arr.put(item);
+
+                    int area = maxW * maxH;
+                    if (area > bestStandardArea) {
+                      bestStandardArea = area;
+                      standardId = id;
+                    }
+                    if (focal < minWideFocal && area >= 2_000_000) {
+                      minWideFocal = focal;
+                      wideId = id;
+                    }
+                    if (minFocus > maxMacroDiopter) {
+                      maxMacroDiopter = minFocus;
+                      macroId = id;
+                    }
+                  }
+
+                  // If macro ended up same as standard, check if there is a dedicated smaller-area close-focus sensor
+                  if (arr.length() >= 3 && macroId != null && macroId.equals(standardId)) {
+                    for (int i = 0; i < arr.length(); i++) {
+                      JSONObject obj = arr.getJSONObject(i);
+                      String cid = obj.getString("id");
+                      int w = obj.getInt("maxWidth");
+                      if (!cid.equals(standardId) && !cid.equals(wideId) && w <= 2560) {
+                        macroId = cid;
+                        break;
+                      }
+                    }
+                  }
+                  // Ensure wideId isn't a tiny 2MP macro sensor when a real multi-MP sensor exists
+                  if (wideId != null && wideId.equals(standardId) && arr.length() >= 2) {
+                    for (int i = 0; i < arr.length(); i++) {
+                      JSONObject obj = arr.getJSONObject(i);
+                      String cid = obj.getString("id");
+                      if (!cid.equals(standardId) && obj.getDouble("focalLength") <= 3.5) {
+                        wideId = cid;
+                        break;
+                      }
+                    }
+                  }
+
+                  JSONObject out = new JSONObject();
+                  out.put("standardId", standardId != null ? standardId : JSONObject.NULL);
+                  out.put("wideId", wideId != null ? wideId : JSONObject.NULL);
+                  out.put("macroId", macroId != null ? macroId : JSONObject.NULL);
+                  out.put("cameras", arr);
+                  return out.toString();
+                } catch (Exception e) {
+                  return "{}";
+                }
               }
 
               @JavascriptInterface

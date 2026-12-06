@@ -32,6 +32,20 @@ import {
   base64ToUint8Array,
   compressVideoFrameToDataUrl,
 } from '../utils/imageCompress';
+import { acquireHardwareLensStream, applyLiveLensConstraints } from '../utils/cameraLens';
+
+function shortTag(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i++) {
+    const c = input.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c + i;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return ((h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0'));
+}
 
 interface UseIntercomOptions {
   deviceName: string;
@@ -215,6 +229,8 @@ export function useIntercom({
   const radarMqttRef = useRef<ServerlessMqttSignaling | null>(null);
   const inboxMqttRef = useRef<ServerlessMqttSignaling | null>(null);
   const radarMapRef = useRef<Map<string, RadarPeer>>(new Map());
+  const lanHotspotActiveRef = useRef<boolean>(false);
+  const lanSeenRoomsRef = useRef<Map<string, { passTag: string; seenAt: number }>>(new Map());
 
   const peerLastSeenRef = useRef<Map<string, number>>(new Map());
   const myPeerIdRef = useRef<string | null>(null);
@@ -408,17 +424,52 @@ export function useIntercom({
     mqtt.publish(JSON.stringify({ from: pid, iv: enc.iv, ciphertext: enc.ciphertext }));
   }, [myRadarId]);
 
+  const publishLanRoomEnvelope = useCallback(
+    async (inner: Record<string, unknown>) => {
+      const bridge = getNativeBridge();
+      const pid = myPeerIdRef.current;
+      if (!bridge?.broadcastLanRadar || !pid) return;
+      const { code, pass } = channelRef.current;
+      if (!code || !pass) return;
+      const enc = await encryptPayload(
+        code,
+        pass,
+        JSON.stringify({
+          ...inner,
+          fromPeerId: pid,
+          fromRadarId: myRadarId,
+          deviceName: deviceNameRef.current,
+          avatarDataUrl: avatarRef.current,
+        }),
+      );
+      bridge.broadcastLanRadar(
+        JSON.stringify({
+          type: 'LAN_ROOM',
+          roomTag: shortTag(`R:${code}`),
+          passTag: shortTag(`P:${code}:${pass}`),
+          from: pid,
+          iv: enc.iv,
+          ciphertext: enc.ciphertext,
+        }),
+      );
+    },
+    [myRadarId],
+  );
+
   const sendSignal = useCallback(
     (msg: Record<string, unknown>) => {
       if (wsRef.current?.readyState === WebSocket.OPEN) {
         wsRef.current.send(JSON.stringify(msg));
         return;
       }
+      if (lanHotspotActiveRef.current) {
+        void publishLanRoomEnvelope(msg);
+      }
       if (mqttRef.current) {
         void publishMqttEnvelope(msg);
       }
     },
-    [publishMqttEnvelope],
+    [publishLanRoomEnvelope, publishMqttEnvelope],
   );
 
   useEffect(() => {
@@ -548,6 +599,18 @@ export function useIntercom({
             passcode: typeof pkt.passcode === 'string' ? pkt.passcode : undefined,
             mode: 'hotspot',
           });
+        } else if (
+          pkt.type === 'LAN_ROOM' &&
+          typeof pkt.roomTag === 'string' &&
+          typeof pkt.passTag === 'string'
+        ) {
+          lanSeenRoomsRef.current.set(pkt.roomTag, {
+            passTag: pkt.passTag,
+            seenAt: Date.now(),
+          });
+          if (lanHotspotActiveRef.current && lanRoomMessageHandlerRef.current) {
+            void lanRoomMessageHandlerRef.current(pkt);
+          }
         }
       } catch {
         // ignore malformed LAN packet
@@ -1423,6 +1486,10 @@ export function useIntercom({
       clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
     }
+    if (lanHotspotActiveRef.current && myPeerIdRef.current) {
+      void publishLanRoomEnvelope({ type: 'presence:bye' });
+    }
+    lanHotspotActiveRef.current = false;
     if (mqttRef.current && myPeerIdRef.current) {
       void publishMqttEnvelope({ type: 'presence:bye' });
     }
@@ -1490,7 +1557,7 @@ export function useIntercom({
     myPeerIdRef.current = null;
     setPeers([]);
     setRttMs(null);
-  }, [publishMqttEnvelope, stopSpectrumLoop]);
+  }, [publishLanRoomEnvelope, publishMqttEnvelope, stopSpectrumLoop]);
 
   const disconnect = useCallback(() => {
     commitActiveSessionToHistory(true);
@@ -1838,6 +1905,144 @@ export function useIntercom({
     ],
   );
 
+  const lanRoomMessageHandlerRef = useRef<((pkt: Record<string, unknown>) => Promise<void>) | null>(null);
+
+  const connectHotspotLan = useCallback(
+    async (cleanedCode: string, targetPasscode: string, seq: number): Promise<boolean> => {
+      const expectedRoomTag = shortTag(`R:${cleanedCode}`);
+      const expectedPassTag = shortTag(`P:${cleanedCode}:${targetPasscode}`);
+      const existingLanRoom = lanSeenRoomsRef.current.get(expectedRoomTag);
+      if (
+        existingLanRoom &&
+        Date.now() - existingLanRoom.seenAt < 20_000 &&
+        existingLanRoom.passTag !== expectedPassTag
+      ) {
+        shouldStayConnectedRef.current = false;
+        setConnectError('WRONG_PASSCODE');
+        setConnectionState('disconnected');
+        return false;
+      }
+
+      await ensureLocalMic();
+      if (seq !== connectionSeqRef.current) return false;
+
+      const pid = myRadarId;
+      myPeerIdRef.current = pid;
+      setMyPeerId(pid);
+      lanHotspotActiveRef.current = true;
+
+      lanRoomMessageHandlerRef.current = async (pkt: Record<string, unknown>) => {
+        if (seq !== connectionSeqRef.current || !lanHotspotActiveRef.current) return;
+        if (pkt.roomTag !== expectedRoomTag || pkt.passTag !== expectedPassTag) return;
+        if (typeof pkt.iv !== 'string' || typeof pkt.ciphertext !== 'string') return;
+        const decrypted = await decryptPayload(cleanedCode, targetPasscode, pkt.iv, pkt.ciphertext);
+        if (!decrypted) return;
+
+        let inner: Record<string, unknown>;
+        try {
+          inner = JSON.parse(decrypted) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        const remoteId = String(inner.fromPeerId ?? pkt.from ?? '');
+        if (!remoteId || remoteId === pid) return;
+        const remoteName = String(inner.deviceName ?? 'Hotspot Peer');
+        const remoteAvatar = typeof inner.avatarDataUrl === 'string' ? inner.avatarDataUrl : undefined;
+        peerLastSeenRef.current.set(remoteId, Date.now());
+
+        if (inner.type === 'presence:hello' || inner.type === 'presence:ping') {
+          let isNew = false;
+          setPeers((prev) => {
+            const existing = prev.find((p) => p.peerId === remoteId);
+            if (existing) {
+              return prev.map((p) =>
+                p.peerId === remoteId
+                  ? {
+                      ...p,
+                      deviceName: remoteName,
+                      avatarDataUrl: remoteAvatar ?? p.avatarDataUrl,
+                      mode: 'hotspot',
+                    }
+                  : p,
+              );
+            }
+            isNew = true;
+            return [
+              ...prev,
+              {
+                peerId: remoteId,
+                deviceName: remoteName,
+                avatarDataUrl: remoteAvatar,
+                mode: 'hotspot',
+                talking: false,
+                joinedAt: Date.now(),
+                status: 'standby',
+                iceType: 'local-lan',
+              },
+            ];
+          });
+
+          if (inner.type === 'presence:hello') {
+            void publishLanRoomEnvelope({ type: 'presence:ping', mode: 'hotspot' });
+          }
+          if (isNew || !peerConnectionsRef.current.has(remoteId)) {
+            const initiator = pid < remoteId;
+            void createPeerConnection(remoteId, remoteName, initiator);
+          }
+          return;
+        }
+
+        if (inner.type === 'presence:bye') {
+          cleanupPeer(remoteId);
+          return;
+        }
+
+        await handleSignalingMessage(inner, 'webrtc');
+      };
+
+      setConnectionState('connected');
+      setConnectError(null);
+      setRttMs(4);
+      acquireBackgroundProtections(cleanedCode);
+
+      // Immediate 3-packet hello burst over Hotspot LAN UDP so peer links in < 1s
+      void publishLanRoomEnvelope({ type: 'presence:hello', mode: 'hotspot' });
+      window.setTimeout(() => {
+        if (seq === connectionSeqRef.current && lanHotspotActiveRef.current) {
+          void publishLanRoomEnvelope({ type: 'presence:hello', mode: 'hotspot' });
+        }
+      }, 350);
+      window.setTimeout(() => {
+        if (seq === connectionSeqRef.current && lanHotspotActiveRef.current) {
+          void publishLanRoomEnvelope({ type: 'presence:hello', mode: 'hotspot' });
+        }
+      }, 850);
+
+      if (pingIntervalRef.current) clearInterval(pingIntervalRef.current);
+      pingIntervalRef.current = window.setInterval(() => {
+        if (seq !== connectionSeqRef.current || !lanHotspotActiveRef.current) return;
+        void publishLanRoomEnvelope({ type: 'presence:ping', mode: 'hotspot' });
+        const now = Date.now();
+        for (const [remoteId, lastSeen] of peerLastSeenRef.current.entries()) {
+          if (now - lastSeen > 18_000) {
+            cleanupPeer(remoteId);
+          }
+        }
+      }, 2500);
+
+      return true;
+    },
+    [
+      acquireBackgroundProtections,
+      cleanupPeer,
+      createPeerConnection,
+      ensureLocalMic,
+      handleSignalingMessage,
+      myRadarId,
+      publishLanRoomEnvelope,
+    ],
+  );
+
   const connectRef = useRef<
     ((code: string, pass: string, targetMode: TransportMode) => Promise<boolean>) | null
   >(null);
@@ -1881,6 +2086,14 @@ export function useIntercom({
       }
 
       const hasCustomServer = Boolean(getCustomServerUrl());
+      const hasNativeLan = Boolean(getNativeBridge()?.broadcastLanRadar);
+
+      // In Hotspot mode on APK (or whenever native LAN UDP bridge exists without custom server),
+      // connect directly over local Wi-Fi/Hotspot LAN UDP + WebRTC with ZERO internet dependency!
+      if (targetMode === 'hotspot' && hasNativeLan && !hasCustomServer) {
+        return connectHotspotLan(cleanedCode, targetPasscode, seq);
+      }
+
       if (isNativeCapacitorOrigin() && !hasCustomServer) {
         const ok = await connectServerlessWss(cleanedCode, targetPasscode, targetMode, seq);
         if (!ok && seq === connectionSeqRef.current) {
@@ -2052,6 +2265,7 @@ export function useIntercom({
       authToken,
       cleanupPeer,
       commitActiveSessionToHistory,
+      connectHotspotLan,
       connectServerlessWss,
       createPeerConnection,
       ensureLocalMic,
@@ -2145,65 +2359,23 @@ export function useIntercom({
   }, [acquireBackgroundProtections, commitActiveSessionToHistory]);
 
   const acquireLensStream = useCallback(
-    async (facing: 'user' | 'environment', lens: LensMode = 'standard', zoom = 1.0): Promise<MediaStream> => {
-      let targetDeviceId: string | undefined;
-      if (facing === 'environment' && navigator.mediaDevices?.enumerateDevices) {
-        try {
-          const devices = await navigator.mediaDevices.enumerateDevices();
-          const videoInputs = devices.filter((d) => d.kind === 'videoinput');
-          if (lens === 'wide') {
-            targetDeviceId = videoInputs.find((d) => /ultra|wide|0\.5|0\.6/i.test(d.label))?.deviceId;
-          } else if (lens === 'macro') {
-            targetDeviceId = videoInputs.find((d) => /macro|close/i.test(d.label))?.deviceId;
-          }
-        } catch {
-          // ignore
-        }
-      }
-
-      const constraints: MediaTrackConstraints = targetDeviceId
-        ? { deviceId: { exact: targetDeviceId }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30, min: 15 } }
-        : { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30, min: 15 } };
-
-      let stream: MediaStream;
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({ video: constraints, audio: false });
-      } catch {
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } },
-          audio: false,
-        });
-      }
-
-      const track = stream.getVideoTracks()[0];
-      if (track) {
-        try {
-          const caps = (track.getCapabilities?.() ?? {}) as Record<string, unknown>;
-          const adv: Record<string, unknown> = {};
-          const targetZoom = lens === 'macro' ? Math.max(2.2, zoom) : lens === 'wide' ? 1.0 : zoom;
-          if (caps.zoom && typeof caps.zoom === 'object') {
-            const z = caps.zoom as { min?: number; max?: number };
-            adv.zoom = Math.max(z.min ?? 1, Math.min(z.max ?? 1, targetZoom));
-          }
-          if (Array.isArray(caps.focusMode)) {
-            if (lens === 'macro' && caps.focusMode.includes('manual')) {
-              adv.focusMode = 'manual';
-              if (caps.focusDistance && typeof caps.focusDistance === 'object') {
-                const fd = caps.focusDistance as { min?: number };
-                if (typeof fd.min === 'number') adv.focusDistance = fd.min;
-              }
-            } else if (caps.focusMode.includes('continuous')) {
-              adv.focusMode = 'continuous';
-            }
-          }
-          if (Object.keys(adv).length > 0) {
-            await track.applyConstraints({ advanced: [adv as MediaTrackConstraintSet] });
-          }
-        } catch {
-          // ignore unsupported constraint
-        }
-      }
-      return stream;
+    async (
+      facing: 'user' | 'environment',
+      lens: LensMode = 'standard',
+      zoom = 1.0,
+    ): Promise<MediaStream> => {
+      const cfg = cameraSettingsRef.current;
+      const result = await acquireHardwareLensStream({
+        facing,
+        lensMode: lens,
+        zoomLevel: zoom,
+        torchEnabled: cfg?.torchEnabled ?? false,
+        resolutionPreset: cfg?.resolutionPreset ?? (cfg?.highResVideo ? '1080p' : '720p'),
+        customRearDeviceId: cfg?.customRearDeviceId,
+        purpose: 'call',
+        withAudio: false,
+      });
+      return result.stream;
     },
     [],
   );
@@ -2311,13 +2483,17 @@ export function useIntercom({
     }
   }, [acquireLensStream, callFacingMode, isVideoCallActive]);
 
-  // Live switch Wide / Macro lens while a video call is active
+  // Live switch Wide / Macro physical lens, custom rear sensor, or resolution while a video call is active
   useEffect(() => {
     if (!isVideoCallActive || !cameraSettings) return;
     let cancelled = false;
     void (async () => {
       try {
-        const nextStream = await acquireLensStream(callFacingMode, cameraSettings.lensMode, cameraSettings.zoomLevel);
+        const nextStream = await acquireLensStream(
+          callFacingMode,
+          cameraSettings.lensMode,
+          cameraSettings.zoomLevel,
+        );
         if (cancelled) {
           for (const tr of nextStream.getTracks()) tr.stop();
           return;
@@ -2346,7 +2522,29 @@ export function useIntercom({
     return () => {
       cancelled = true;
     };
-  }, [acquireLensStream, callFacingMode, cameraSettings?.lensMode, isVideoCallActive]);
+  }, [
+    acquireLensStream,
+    callFacingMode,
+    cameraSettings?.lensMode,
+    cameraSettings?.resolutionPreset,
+    cameraSettings?.customRearDeviceId,
+    isVideoCallActive,
+  ]);
+
+  // Apply zoom/torch live without restarting camera stream when slider moves
+  useEffect(() => {
+    if (!isVideoCallActive || !cameraSettings || !localVideoStreamRef.current) return;
+    const track = localVideoStreamRef.current.getVideoTracks()[0];
+    if (track) {
+      void applyLiveLensConstraints(track, {
+        lensMode: cameraSettings.lensMode,
+        zoomLevel: cameraSettings.zoomLevel,
+        torchEnabled: cameraSettings.torchEnabled,
+        resolutionPreset: cameraSettings.resolutionPreset,
+        purpose: 'call',
+      });
+    }
+  }, [cameraSettings?.zoomLevel, cameraSettings?.torchEnabled, cameraSettings?.lensMode, isVideoCallActive]);
 
   const startTalking = useCallback(async () => {
     const stream = await ensureLocalMic();
