@@ -6,6 +6,7 @@ import type {
   CameraSettings,
   ChannelMessage,
   IncomingCallInvite,
+  IncomingTransferPreview,
   LensMode,
   PeerInfo,
   RadarPeer,
@@ -75,16 +76,81 @@ interface LargeMediaTransferBuffer {
   senderId: string;
   senderName: string;
   senderAvatar?: string;
-  kind: 'video' | 'photo';
+  targetPeerId?: string;
+  kind: 'video' | 'photo' | 'audio' | 'file';
   mimeType: string;
   fileName: string;
   fileSize: number;
   caption?: string;
+  thumbnailDataUrl?: string;
   totalChunks: number;
   parts: Array<Uint8Array<ArrayBuffer> | null>;
   receivedCount: number;
   transport: ChannelMessage['transport'];
   timestamp: number;
+}
+
+async function extractQuickMediaThumbnail(
+  file: Blob,
+  kind: 'video' | 'photo' | 'audio' | 'file',
+): Promise<string | undefined> {
+  if (kind !== 'video' && kind !== 'photo') return undefined;
+  let objUrl = '';
+  try {
+    objUrl = URL.createObjectURL(file);
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return undefined;
+
+    if (kind === 'photo') {
+      const img = new Image();
+      await new Promise<void>((resolve, reject) => {
+        const timer = window.setTimeout(() => reject(new Error('timeout')), 1800);
+        img.onload = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        img.onerror = () => {
+          clearTimeout(timer);
+          reject(new Error('img'));
+        };
+        img.src = objUrl;
+      });
+      const scale = Math.min(1, 180 / Math.max(img.width || 180, img.height || 180));
+      canvas.width = Math.max(48, Math.round((img.width || 180) * scale));
+      canvas.height = Math.max(48, Math.round((img.height || 180) * scale));
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      return canvas.toDataURL('image/jpeg', 0.6);
+    }
+
+    const vid = document.createElement('video');
+    vid.muted = true;
+    vid.playsInline = true;
+    vid.preload = 'metadata';
+    await new Promise<void>((resolve, reject) => {
+      const timer = window.setTimeout(() => reject(new Error('timeout')), 2200);
+      vid.onloadeddata = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      vid.onerror = () => {
+        clearTimeout(timer);
+        reject(new Error('vid'));
+      };
+      vid.src = objUrl;
+    });
+    const vw = vid.videoWidth || 320;
+    const vh = vid.videoHeight || 240;
+    const scale = Math.min(1, 200 / Math.max(vw, vh));
+    canvas.width = Math.max(64, Math.round(vw * scale));
+    canvas.height = Math.max(48, Math.round(vh * scale));
+    ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/jpeg', 0.6);
+  } catch {
+    return undefined;
+  } finally {
+    if (objUrl) URL.revokeObjectURL(objUrl);
+  }
 }
 
 interface SavedSession {
@@ -204,6 +270,7 @@ export function useIntercom({
   const [spectrum, setSpectrum] = useState<number[]>(new Array(16).fill(4));
   const [receivingFrom, setReceivingFrom] = useState<string | null>(null);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const [incomingTransfers, setIncomingTransfers] = useState<IncomingTransferPreview[]>([]);
 
   // Live Radar, Trusted Contacts & Call Requests
   const [radarPeers, setRadarPeers] = useState<RadarPeer[]>([]);
@@ -280,6 +347,8 @@ export function useIntercom({
   const remoteBoostersRef = useRef<Map<string, RemoteAudioBoostHandle>>(new Map());
   const chunkBuffersRef = useRef<Map<string, PendingChunkBuffer>>(new Map());
   const largeMediaBuffersRef = useRef<Map<string, LargeMediaTransferBuffer>>(new Map());
+  const activeUploadCancelRef = useRef<{ id: string; cancelled: boolean } | null>(null);
+  const previewExpiryTimersRef = useRef<Map<string, number>>(new Map());
 
   const offlinePcRef = useRef<RTCPeerConnection | null>(null);
   const offlineDcRef = useRef<RTCDataChannel | null>(null);
@@ -1175,6 +1244,7 @@ export function useIntercom({
       payload: {
         id: string;
         fromPeerId: string;
+        targetPeerId?: string;
         deviceName: string;
         avatarDataUrl?: string;
         kind: ChannelMessage['kind'];
@@ -1184,6 +1254,7 @@ export function useIntercom({
       },
       transport: ChannelMessage['transport'],
     ) => {
+      if (payload.targetPeerId && payload.targetPeerId !== myPeerIdRef.current) return;
       if (!rememberSignalId(`msg:${payload.id}`)) return;
       const { code, pass } = channelRef.current;
       const decryptedJson = await decryptPayload(code || 'OFFLINE', pass || 'HOTSPOT', payload.iv, payload.ciphertext);
@@ -1194,12 +1265,19 @@ export function useIntercom({
           text?: string;
           imageDataUrl?: string;
           videoDataUrl?: string;
+          audioDataUrl?: string;
+          fileDataUrl?: string;
           fileName?: string;
           fileSize?: number;
           caption?: string;
           statusCode?: string;
           avatarDataUrl?: string;
+          targetPeerId?: string;
+          targetPeerName?: string;
         };
+
+        const effectiveTargetId = parsed.targetPeerId || payload.targetPeerId;
+        if (effectiveTargetId && effectiveTargetId !== myPeerIdRef.current) return;
 
         const msg: ChannelMessage = {
           id: payload.id,
@@ -1207,11 +1285,15 @@ export function useIntercom({
           senderId: payload.fromPeerId,
           senderName: payload.deviceName,
           senderAvatar: payload.avatarDataUrl ?? parsed.avatarDataUrl,
+          targetPeerId: effectiveTargetId,
+          targetPeerName: parsed.targetPeerName,
           timestamp: payload.timestamp || Date.now(),
           isSelf: false,
           text: parsed.text,
           imageDataUrl: parsed.imageDataUrl,
           videoDataUrl: parsed.videoDataUrl,
+          audioDataUrl: parsed.audioDataUrl,
+          fileDataUrl: parsed.fileDataUrl,
           fileName: parsed.fileName,
           fileSize: parsed.fileSize,
           caption: parsed.caption,
@@ -1225,6 +1307,13 @@ export function useIntercom({
           return [...prev, msg];
         });
 
+        // Clear any live typing preview from this sender
+        if (payload.kind === 'text') {
+          setIncomingTransfers((prev) =>
+            prev.filter((item) => !(item.senderId === payload.fromPeerId && item.kind === 'text')),
+          );
+        }
+
         if (payload.kind === 'sos') {
           playSosAlertSound();
           onIncomingSos?.(payload.deviceName);
@@ -1236,30 +1325,139 @@ export function useIntercom({
     [onIncomingSos, rememberSignalId],
   );
 
+  const upsertIncomingPreview = useCallback((entry: IncomingTransferPreview, expireMs = 0) => {
+    const existingTimer = previewExpiryTimersRef.current.get(entry.transferId);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      previewExpiryTimersRef.current.delete(entry.transferId);
+    }
+    setIncomingTransfers((prev) => {
+      const idx = prev.findIndex((p) => p.transferId === entry.transferId);
+      if (idx === -1) return [entry, ...prev].slice(0, 6);
+      const copy = [...prev];
+      copy[idx] = { ...copy[idx], ...entry };
+      return copy;
+    });
+    if (expireMs > 0) {
+      const tid = window.setTimeout(() => {
+        previewExpiryTimersRef.current.delete(entry.transferId);
+        setIncomingTransfers((prev) => prev.filter((p) => p.transferId !== entry.transferId));
+      }, expireMs);
+      previewExpiryTimersRef.current.set(entry.transferId, tid);
+    }
+  }, []);
+
+  const removeIncomingPreview = useCallback((transferId: string) => {
+    const existingTimer = previewExpiryTimersRef.current.get(transferId);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      previewExpiryTimersRef.current.delete(transferId);
+    }
+    setIncomingTransfers((prev) => prev.filter((p) => p.transferId !== transferId));
+  }, []);
+
   const handleLargeMediaFrame = useCallback(
     async (frame: Record<string, unknown>, fallbackPeerId: string, fallbackName: string, transport: ChannelMessage['transport']) => {
+      const targetPeerId = typeof frame.targetPeerId === 'string' && frame.targetPeerId ? frame.targetPeerId : undefined;
+      if (targetPeerId && targetPeerId !== myPeerIdRef.current) return;
+
       const transferId = String(frame.transferId ?? '');
       if (!transferId) return;
       const { code, pass } = channelRef.current;
 
+      if (frame.type === 'transfer:preview') {
+        const active = frame.active !== false;
+        if (!active) {
+          removeIncomingPreview(transferId);
+          return;
+        }
+        const previewKindRaw = String(frame.kind ?? 'text');
+        const previewKind: IncomingTransferPreview['kind'] =
+          previewKindRaw === 'photo' ||
+          previewKindRaw === 'video' ||
+          previewKindRaw === 'audio' ||
+          previewKindRaw === 'file'
+            ? previewKindRaw
+            : 'text';
+        upsertIncomingPreview(
+          {
+            transferId,
+            senderId: String(frame.fromPeerId ?? fallbackPeerId),
+            senderName: String(frame.deviceName ?? fallbackName),
+            senderAvatar: typeof frame.avatarDataUrl === 'string' ? frame.avatarDataUrl : undefined,
+            kind: previewKind,
+            fileName: typeof frame.fileName === 'string' ? frame.fileName : undefined,
+            fileSize: typeof frame.fileSize === 'number' ? frame.fileSize : undefined,
+            thumbnailDataUrl: typeof frame.thumbnailDataUrl === 'string' ? frame.thumbnailDataUrl : undefined,
+            previewText: typeof frame.previewText === 'string' ? frame.previewText.slice(0, 120) : undefined,
+            percent: Number(frame.percent ?? 0),
+            receivedChunks: 0,
+            totalChunks: Number(frame.totalChunks ?? 1),
+            isPrivate: Boolean(targetPeerId),
+            startedAt: Date.now(),
+          },
+          previewKind === 'text' ? 5000 : 18000,
+        );
+        return;
+      }
+
+      if (frame.type === 'media:chunk-cancel') {
+        largeMediaBuffersRef.current.delete(transferId);
+        removeIncomingPreview(transferId);
+        return;
+      }
+
       if (frame.type === 'media:chunk-start') {
+        const rawKind = String(frame.kind ?? 'video');
+        const mediaKind: 'video' | 'photo' | 'audio' | 'file' =
+          rawKind === 'photo' || rawKind === 'audio' || rawKind === 'file' ? rawKind : 'video';
         const totalChunks = Math.max(1, Number(frame.totalChunks ?? 1));
+        const senderId = String(frame.fromPeerId ?? fallbackPeerId);
+        const senderName = String(frame.deviceName ?? fallbackName);
+        const senderAvatar = typeof frame.avatarDataUrl === 'string' ? frame.avatarDataUrl : undefined;
+        const fileName = String(frame.fileName ?? `wavelink-media-${Date.now()}`);
+        const fileSize = Number(frame.fileSize ?? 0);
+        const caption = typeof frame.caption === 'string' ? frame.caption : undefined;
+        const thumbnailDataUrl = typeof frame.thumbnailDataUrl === 'string' ? frame.thumbnailDataUrl : undefined;
+
         largeMediaBuffersRef.current.set(transferId, {
           transferId,
-          senderId: String(frame.fromPeerId ?? fallbackPeerId),
-          senderName: String(frame.deviceName ?? fallbackName),
-          senderAvatar: typeof frame.avatarDataUrl === 'string' ? frame.avatarDataUrl : undefined,
-          kind: frame.kind === 'photo' ? 'photo' : 'video',
-          mimeType: String(frame.mimeType ?? 'video/mp4'),
-          fileName: String(frame.fileName ?? `wavelink-media-${Date.now()}.mp4`),
-          fileSize: Number(frame.fileSize ?? 0),
-          caption: typeof frame.caption === 'string' ? frame.caption : undefined,
+          senderId,
+          senderName,
+          senderAvatar,
+          targetPeerId,
+          kind: mediaKind,
+          mimeType: String(frame.mimeType ?? 'application/octet-stream'),
+          fileName,
+          fileSize,
+          caption,
+          thumbnailDataUrl,
           totalChunks,
           parts: new Array(totalChunks).fill(null),
           receivedCount: 0,
           transport,
           timestamp: Date.now(),
         });
+
+        upsertIncomingPreview(
+          {
+            transferId,
+            senderId,
+            senderName,
+            senderAvatar,
+            kind: mediaKind,
+            fileName,
+            fileSize,
+            thumbnailDataUrl,
+            previewText: caption,
+            percent: 1,
+            receivedChunks: 0,
+            totalChunks,
+            isPrivate: Boolean(targetPeerId),
+            startedAt: Date.now(),
+          },
+          60_000,
+        );
         return;
       }
 
@@ -1276,8 +1474,33 @@ export function useIntercom({
           buf.parts[idx] = base64ToUint8Array(plainB64);
           buf.receivedCount += 1;
         }
+        const pct = Math.min(99, Math.round((buf.receivedCount / buf.totalChunks) * 100));
+        if (buf.receivedCount < buf.totalChunks) {
+          upsertIncomingPreview(
+            {
+              transferId,
+              senderId: buf.senderId,
+              senderName: buf.senderName,
+              senderAvatar: buf.senderAvatar,
+              kind: buf.kind,
+              fileName: buf.fileName,
+              fileSize: buf.fileSize,
+              thumbnailDataUrl: buf.thumbnailDataUrl,
+              previewText: buf.caption,
+              percent: pct,
+              receivedChunks: buf.receivedCount,
+              totalChunks: buf.totalChunks,
+              isPrivate: Boolean(buf.targetPeerId),
+              startedAt: buf.timestamp,
+            },
+            60_000,
+          );
+          return;
+        }
+
         if (buf.receivedCount === buf.totalChunks) {
           largeMediaBuffersRef.current.delete(transferId);
+          removeIncomingPreview(transferId);
           const validParts = buf.parts.filter((p): p is Uint8Array<ArrayBuffer> => Boolean(p));
           const blob = new Blob(validParts, { type: buf.mimeType });
           const blobUrl = URL.createObjectURL(blob);
@@ -1287,10 +1510,14 @@ export function useIntercom({
             senderId: buf.senderId,
             senderName: buf.senderName,
             senderAvatar: buf.senderAvatar,
+            targetPeerId: buf.targetPeerId,
+            targetPeerName: buf.targetPeerId ? deviceNameRef.current : undefined,
             timestamp: buf.timestamp,
             isSelf: false,
             imageDataUrl: buf.kind === 'photo' ? blobUrl : undefined,
             videoDataUrl: buf.kind === 'video' ? blobUrl : undefined,
+            audioDataUrl: buf.kind === 'audio' ? blobUrl : undefined,
+            fileDataUrl: buf.kind === 'file' ? blobUrl : undefined,
             fileName: buf.fileName,
             fileSize: buf.fileSize || blob.size,
             caption: buf.caption,
@@ -1301,7 +1528,7 @@ export function useIntercom({
         }
       }
     },
-    [],
+    [removeIncomingPreview, upsertIncomingPreview],
   );
 
   const wireDataChannel = useCallback(
@@ -1310,7 +1537,13 @@ export function useIntercom({
         if (typeof event.data !== 'string') return;
         try {
           const frame = JSON.parse(event.data) as Record<string, unknown>;
-          if (frame.type === 'media:chunk-start' || frame.type === 'media:chunk' || frame.type === 'media:chunk-end') {
+          if (
+            frame.type === 'media:chunk-start' ||
+            frame.type === 'media:chunk' ||
+            frame.type === 'media:chunk-end' ||
+            frame.type === 'media:chunk-cancel' ||
+            frame.type === 'transfer:preview'
+          ) {
             void handleLargeMediaFrame(frame, remotePeerId, remoteName, transport);
             return;
           }
@@ -1882,7 +2115,13 @@ export function useIntercom({
         return;
       }
 
-      if (type === 'media:chunk-start' || type === 'media:chunk' || type === 'media:chunk-end') {
+      if (
+        type === 'media:chunk-start' ||
+        type === 'media:chunk' ||
+        type === 'media:chunk-end' ||
+        type === 'media:chunk-cancel' ||
+        type === 'transfer:preview'
+      ) {
         await handleLargeMediaFrame(
           msg,
           String(msg.fromPeerId ?? 'peer'),
@@ -1897,6 +2136,7 @@ export function useIntercom({
           msg as unknown as {
             id: string;
             fromPeerId: string;
+            targetPeerId?: string;
             deviceName: string;
             avatarDataUrl?: string;
             kind: ChannelMessage['kind'];
@@ -2723,7 +2963,7 @@ export function useIntercom({
         lensMode: lens,
         zoomLevel: zoom,
         torchEnabled: torchActive,
-        preferTorch: facing === 'environment' && flashMode !== 'off',
+        preferTorch: torchActive,
         resolutionPreset: cfg?.resolutionPreset ?? (cfg?.highResVideo ? '1080p' : '720p'),
         customRearDeviceId: overrideDeviceId !== undefined ? (overrideDeviceId || undefined) : cfg?.customRearDeviceId,
         purpose: 'call',
@@ -2821,7 +3061,7 @@ export function useIntercom({
         try {
           if (previewEl.readyState >= 2) {
             const lm = cameraSettingsRef.current?.lensMode ?? 'standard';
-            const lz = lm === 'macro' ? Math.max(3.5, cameraSettingsRef.current?.zoomLevel ?? 3.5) : lm === 'wide' ? 1 : (cameraSettingsRef.current?.zoomLevel ?? 1);
+            const lz = lm === 'wide' ? 1 : (cameraSettingsRef.current?.zoomLevel ?? 1);
             const frameUrl = await compressVideoFrameToDataUrl(previewEl, 640, 0.75, lz);
             sendSignal({ type: 'video:frame', data: frameUrl });
           }
@@ -3092,25 +3332,105 @@ export function useIntercom({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [audioSettings.openMic, connectionState, offlineConnected]);
 
+  const sendTransferPreview = useCallback(
+    (preview: {
+      transferId: string;
+      kind: 'text' | 'photo' | 'video' | 'audio' | 'file';
+      active: boolean;
+      previewText?: string;
+      fileName?: string;
+      fileSize?: number;
+      targetPeerId?: string;
+    }) => {
+      const resolvedTarget =
+        preview.targetPeerId && preview.targetPeerId !== 'all' ? preview.targetPeerId : undefined;
+      const packet: Record<string, unknown> = {
+        type: 'transfer:preview',
+        transferId: preview.transferId,
+        kind: preview.kind,
+        active: preview.active,
+        previewText: preview.previewText,
+        fileName: preview.fileName,
+        fileSize: preview.fileSize,
+        targetPeerId: resolvedTarget,
+        deviceName: deviceNameRef.current,
+        avatarDataUrl: avatarRef.current,
+      };
+      const serialized = JSON.stringify(packet);
+      let deliveredDc = false;
+      if (resolvedTarget) {
+        const dc = dataChannelsRef.current.get(resolvedTarget);
+        if (dc?.readyState === 'open') {
+          try {
+            dc.send(serialized);
+            deliveredDc = true;
+          } catch {
+            // fallback below
+          }
+        }
+      } else {
+        if (offlineDcRef.current?.readyState === 'open') {
+          try {
+            offlineDcRef.current.send(serialized);
+            deliveredDc = true;
+          } catch {
+            // ignore
+          }
+        }
+        for (const peer of peers) {
+          const dc = dataChannelsRef.current.get(peer.peerId);
+          if (dc?.readyState === 'open') {
+            try {
+              dc.send(serialized);
+              deliveredDc = true;
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+      if (!deliveredDc || !resolvedTarget) {
+        sendSignal(packet);
+      }
+    },
+    [peers, sendSignal],
+  );
+
   const sendMessage = useCallback(
     async (payload: {
       kind: ChannelMessage['kind'];
       text?: string;
       imageDataUrl?: string;
       videoDataUrl?: string;
+      audioDataUrl?: string;
+      fileDataUrl?: string;
+      fileName?: string;
+      fileSize?: number;
       caption?: string;
       statusCode?: string;
+      targetPeerId?: string;
     }) => {
       const id = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`;
       const timestamp = Date.now();
       const { code, pass } = channelRef.current;
+      const targetPeerId =
+        payload.targetPeerId && payload.targetPeerId !== 'all' ? payload.targetPeerId : undefined;
+      const targetPeerObj = targetPeerId ? peers.find((p) => p.peerId === targetPeerId) : undefined;
+      const targetPeerName = targetPeerObj?.deviceName;
+
       const plaintext = JSON.stringify({
         text: payload.text,
         imageDataUrl: payload.imageDataUrl,
         videoDataUrl: payload.videoDataUrl,
+        audioDataUrl: payload.audioDataUrl,
+        fileDataUrl: payload.fileDataUrl,
+        fileName: payload.fileName,
+        fileSize: payload.fileSize,
         caption: payload.caption,
         statusCode: payload.statusCode,
         avatarDataUrl: avatarRef.current,
+        targetPeerId,
+        targetPeerName,
       });
 
       const encrypted = await encryptPayload(code || 'OFFLINE', pass || 'HOTSPOT', plaintext);
@@ -3121,6 +3441,7 @@ export function useIntercom({
           type: 'msg:encrypted',
           id,
           kind: payload.kind,
+          targetPeerId,
           deviceName: deviceNameRef.current,
           avatarDataUrl: avatarRef.current,
           iv: encrypted.iv,
@@ -3146,31 +3467,49 @@ export function useIntercom({
         }
       };
 
-      if (offlineDcRef.current?.readyState === 'open') {
-        sendOverDc(offlineDcRef.current);
-        sentOverWebRtc = true;
-      }
-
-      let missingDcPeers = false;
-      for (const peer of peers) {
-        const dc = dataChannelsRef.current.get(peer.peerId);
+      if (targetPeerId) {
+        const dc = dataChannelsRef.current.get(targetPeerId);
         if (dc && dc.readyState === 'open') {
           sendOverDc(dc);
           sentOverWebRtc = true;
         } else {
-          missingDcPeers = true;
+          sendSignal({
+            type: 'msg:encrypted',
+            id,
+            kind: payload.kind,
+            targetPeerId,
+            iv: encrypted.iv,
+            ciphertext: encrypted.ciphertext,
+            timestamp,
+          });
         }
-      }
+      } else {
+        if (offlineDcRef.current?.readyState === 'open') {
+          sendOverDc(offlineDcRef.current);
+          sentOverWebRtc = true;
+        }
 
-      if (missingDcPeers || peers.length === 0) {
-        sendSignal({
-          type: 'msg:encrypted',
-          id,
-          kind: payload.kind,
-          iv: encrypted.iv,
-          ciphertext: encrypted.ciphertext,
-          timestamp,
-        });
+        let missingDcPeers = false;
+        for (const peer of peers) {
+          const dc = dataChannelsRef.current.get(peer.peerId);
+          if (dc && dc.readyState === 'open') {
+            sendOverDc(dc);
+            sentOverWebRtc = true;
+          } else {
+            missingDcPeers = true;
+          }
+        }
+
+        if (missingDcPeers || peers.length === 0) {
+          sendSignal({
+            type: 'msg:encrypted',
+            id,
+            kind: payload.kind,
+            iv: encrypted.iv,
+            ciphertext: encrypted.ciphertext,
+            timestamp,
+          });
+        }
       }
 
       const localMsg: ChannelMessage = {
@@ -3179,11 +3518,17 @@ export function useIntercom({
         senderId: myPeerIdRef.current ?? 'self',
         senderName: deviceNameRef.current,
         senderAvatar: avatarRef.current,
+        targetPeerId,
+        targetPeerName,
         timestamp,
         isSelf: true,
         text: payload.text,
         imageDataUrl: payload.imageDataUrl,
         videoDataUrl: payload.videoDataUrl,
+        audioDataUrl: payload.audioDataUrl,
+        fileDataUrl: payload.fileDataUrl,
+        fileName: payload.fileName,
+        fileSize: payload.fileSize,
         caption: payload.caption,
         statusCode: payload.statusCode,
         encrypted: encrypted.aes,
@@ -3196,28 +3541,60 @@ export function useIntercom({
     [offlineConnected, peers, sendSignal],
   );
 
-  // Unlimited-Size Chunked Video / File Streaming (safe chunking for WebRTC DataChannel, LAN & MQTT!)
-  const sendLargeMediaFile = useCallback(
-    async (file: Blob, fileName: string, kind: 'video' | 'photo', caption?: string) => {
-      const transferId = crypto.randomUUID ? crypto.randomUUID() : `vid-${Date.now()}-${Math.random()}`;
-      const mimeType = file.type || (kind === 'video' ? 'video/mp4' : 'image/jpeg');
-      const { code, pass } = channelRef.current;
+  const cancelLargeMediaTransfer = useCallback(() => {
+    const active = activeUploadCancelRef.current;
+    if (!active) return;
+    active.cancelled = true;
+    setUploadProgress(null);
+  }, []);
 
+  // Unlimited-Size Cancelable Chunked Video / Photo / Audio / File Streaming (with Receiver Live Preview & Target Routing)
+  const sendLargeMediaFile = useCallback(
+    async (
+      file: Blob,
+      fileName: string,
+      kind: 'video' | 'photo' | 'audio' | 'file',
+      caption?: string,
+      rawTargetPeerId?: string,
+    ) => {
+      const transferId = crypto.randomUUID ? crypto.randomUUID() : `vid-${Date.now()}-${Math.random()}`;
+      const mimeType = file.type || (kind === 'video' ? 'video/mp4' : kind === 'audio' ? 'audio/mpeg' : kind === 'photo' ? 'image/jpeg' : 'application/octet-stream');
+      const { code, pass } = channelRef.current;
+      const targetPeerId =
+        rawTargetPeerId && rawTargetPeerId !== 'all' ? rawTargetPeerId : undefined;
+      const targetPeerName = targetPeerId
+        ? peers.find((p) => p.peerId === targetPeerId)?.deviceName
+        : undefined;
+
+      activeUploadCancelRef.current = { id: transferId, cancelled: false };
       setUploadProgress(1);
 
+      const thumbnailDataUrl = await extractQuickMediaThumbnail(file, kind);
+      if (activeUploadCancelRef.current?.id === transferId && activeUploadCancelRef.current.cancelled) {
+        activeUploadCancelRef.current = null;
+        setUploadProgress(null);
+        return undefined;
+      }
+
       const activeDcs: RTCDataChannel[] = [];
-      if (offlineDcRef.current?.readyState === 'open') activeDcs.push(offlineDcRef.current);
-      for (const peer of peers) {
-        const dc = dataChannelsRef.current.get(peer.peerId);
+      if (targetPeerId) {
+        const dc = dataChannelsRef.current.get(targetPeerId);
         if (dc?.readyState === 'open') activeDcs.push(dc);
+      } else {
+        if (offlineDcRef.current?.readyState === 'open') activeDcs.push(offlineDcRef.current);
+        for (const peer of peers) {
+          const dc = dataChannelsRef.current.get(peer.peerId);
+          if (dc?.readyState === 'open') activeDcs.push(dc);
+        }
       }
 
       const hasWsOpen = wsRef.current?.readyState === WebSocket.OPEN;
       const hasMqttRelay =
         Boolean(mqttRef.current) &&
         (!hasWsOpen || Array.from(peerSourceRef.current.values()).some((s) => s === 'mqtt'));
+      const expectedDcCount = targetPeerId ? 1 : Math.max(1, peers.length);
       const hasRelayFallback =
-        activeDcs.length < Math.max(1, peers.length) ||
+        activeDcs.length < expectedDcCount ||
         (!offlineConnected && activeDcs.length === 0);
       const chunkSize = hasMqttRelay ? 10 * 1024 : hasRelayFallback ? 20 * 1024 : LARGE_MEDIA_CHUNK_BYTES;
       const chunkDelayMs = hasMqttRelay ? 70 : hasRelayFallback ? 26 : 6;
@@ -3226,11 +3603,13 @@ export function useIntercom({
       const startPacket = {
         type: 'media:chunk-start',
         transferId,
+        targetPeerId,
         kind,
         mimeType,
         fileName,
         fileSize: file.size,
         caption,
+        thumbnailDataUrl,
         totalChunks,
         deviceName: deviceNameRef.current,
         avatarDataUrl: avatarRef.current,
@@ -3269,6 +3648,11 @@ export function useIntercom({
         }
       };
 
+      const isCancelled = () =>
+        !activeUploadCancelRef.current ||
+        activeUploadCancelRef.current.id !== transferId ||
+        activeUploadCancelRef.current.cancelled;
+
       try {
         await dispatchJson(JSON.stringify(startPacket));
         if (hasRelayFallback) {
@@ -3276,15 +3660,34 @@ export function useIntercom({
         }
 
         for (let idx = 0; idx < totalChunks; idx++) {
+          if (isCancelled()) {
+            const cancelPkt = { type: 'media:chunk-cancel', transferId, targetPeerId };
+            await dispatchJson(JSON.stringify(cancelPkt));
+            if (hasRelayFallback) {
+              await sendSignalAsync(cancelPkt);
+            }
+            return undefined;
+          }
+
           const start = idx * chunkSize;
           const end = Math.min(file.size, start + chunkSize);
           const sliceBuf = await file.slice(start, end).arrayBuffer();
           const b64 = arrayBufferToBase64(sliceBuf);
           const enc = await encryptPayload(code || 'OFFLINE', pass || 'HOTSPOT', b64);
 
+          if (isCancelled()) {
+            const cancelPkt = { type: 'media:chunk-cancel', transferId, targetPeerId };
+            await dispatchJson(JSON.stringify(cancelPkt));
+            if (hasRelayFallback) {
+              await sendSignalAsync(cancelPkt);
+            }
+            return undefined;
+          }
+
           const chunkPacket = {
             type: 'media:chunk',
             transferId,
+            targetPeerId,
             index: idx,
             iv: enc.iv,
             data: enc.ciphertext,
@@ -3299,7 +3702,16 @@ export function useIntercom({
           await new Promise((r) => setTimeout(r, chunkDelayMs));
         }
 
-        const endPacket = { type: 'media:chunk-end', transferId };
+        if (isCancelled()) {
+          const cancelPkt = { type: 'media:chunk-cancel', transferId, targetPeerId };
+          await dispatchJson(JSON.stringify(cancelPkt));
+          if (hasRelayFallback) {
+            await sendSignalAsync(cancelPkt);
+          }
+          return undefined;
+        }
+
+        const endPacket = { type: 'media:chunk-end', transferId, targetPeerId };
         await dispatchJson(JSON.stringify(endPacket));
         if (hasRelayFallback) {
           await sendSignalAsync(endPacket);
@@ -3312,10 +3724,14 @@ export function useIntercom({
           senderId: myPeerIdRef.current ?? 'self',
           senderName: deviceNameRef.current,
           senderAvatar: avatarRef.current,
+          targetPeerId,
+          targetPeerName,
           timestamp: Date.now(),
           isSelf: true,
           imageDataUrl: kind === 'photo' ? localObjectUrl : undefined,
           videoDataUrl: kind === 'video' ? localObjectUrl : undefined,
+          audioDataUrl: kind === 'audio' ? localObjectUrl : undefined,
+          fileDataUrl: kind === 'file' ? localObjectUrl : undefined,
           fileName,
           fileSize: file.size,
           caption,
@@ -3325,7 +3741,10 @@ export function useIntercom({
         setMessages((prev) => [...prev, localMsg]);
         return localMsg;
       } finally {
-        setTimeout(() => setUploadProgress(null), 500);
+        if (activeUploadCancelRef.current?.id === transferId) {
+          activeUploadCancelRef.current = null;
+        }
+        setTimeout(() => setUploadProgress(null), 400);
       }
     },
     [offlineConnected, peers, sendSignalAsync],
@@ -3556,12 +3975,15 @@ export function useIntercom({
     spectrum,
     receivingFrom,
     uploadProgress,
+    incomingTransfers,
     connect,
     disconnect,
     startTalking,
     stopTalking,
     sendMessage,
     sendLargeMediaFile,
+    cancelLargeMediaTransfer,
+    sendTransferPreview,
     // Radar, Trusted Contacts & Call Requests
     radarPeers,
     rescanRadar,

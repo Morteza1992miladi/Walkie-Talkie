@@ -803,37 +803,55 @@ async function startServer() {
       if (type === 'msg:encrypted') {
         if (typeof msg.ciphertext !== 'string' || typeof msg.iv !== 'string') return;
         if (msg.ciphertext.length > 16 * 1024 * 1024) return;
-        broadcastToRoom(
-          channelCode,
-          {
-            type: 'msg:encrypted',
-            id: typeof msg.id === 'string' ? msg.id : crypto.randomUUID(),
-            fromPeerId: peerId,
-            deviceName: peer.deviceName,
-            avatarDataUrl: peer.avatarDataUrl,
-            kind: typeof msg.kind === 'string' ? msg.kind : 'text',
-            iv: msg.iv,
-            ciphertext: msg.ciphertext,
-            timestamp: Date.now(),
-          },
-          peerId,
-        );
+        const targetPeerId = typeof msg.targetPeerId === 'string' && msg.targetPeerId.trim() ? msg.targetPeerId.trim() : undefined;
+        const outPayload = {
+          type: 'msg:encrypted',
+          id: typeof msg.id === 'string' ? msg.id : crypto.randomUUID(),
+          fromPeerId: peerId,
+          targetPeerId,
+          deviceName: peer.deviceName,
+          avatarDataUrl: peer.avatarDataUrl,
+          kind: typeof msg.kind === 'string' ? msg.kind : 'text',
+          iv: msg.iv,
+          ciphertext: msg.ciphertext,
+          timestamp: Date.now(),
+        };
+        if (targetPeerId) {
+          const targetPeer = rooms.get(channelCode)?.get(targetPeerId);
+          if (targetPeer && targetPeer.ws.readyState === WebSocket.OPEN) {
+            targetPeer.ws.send(JSON.stringify(outPayload));
+          }
+        } else {
+          broadcastToRoom(channelCode, outPayload, peerId);
+        }
         return;
       }
 
-      if (type === 'media:chunk-start' || type === 'media:chunk' || type === 'media:chunk-end') {
-        if (typeof msg.transferId !== 'string') return;
+      if (
+        type === 'media:chunk-start' ||
+        type === 'media:chunk' ||
+        type === 'media:chunk-end' ||
+        type === 'media:chunk-cancel' ||
+        type === 'transfer:preview'
+      ) {
         if (typeof msg.data === 'string' && msg.data.length > 2 * 1024 * 1024) return;
-        broadcastToRoom(
-          channelCode,
-          {
-            ...msg,
-            fromPeerId: peerId,
-            deviceName: peer.deviceName,
-            avatarDataUrl: peer.avatarDataUrl,
-          },
-          peerId,
-        );
+        if (typeof msg.thumbnailDataUrl === 'string' && msg.thumbnailDataUrl.length > 128 * 1024) return;
+        const targetPeerId = typeof msg.targetPeerId === 'string' && msg.targetPeerId.trim() ? msg.targetPeerId.trim() : undefined;
+        const outPayload = {
+          ...msg,
+          fromPeerId: peerId,
+          targetPeerId,
+          deviceName: peer.deviceName,
+          avatarDataUrl: type === 'media:chunk' ? undefined : peer.avatarDataUrl,
+        };
+        if (targetPeerId) {
+          const targetPeer = rooms.get(channelCode)?.get(targetPeerId);
+          if (targetPeer && targetPeer.ws.readyState === WebSocket.OPEN) {
+            targetPeer.ws.send(JSON.stringify(outPayload));
+          }
+        } else {
+          broadcastToRoom(channelCode, outPayload, peerId);
+        }
         return;
       }
 

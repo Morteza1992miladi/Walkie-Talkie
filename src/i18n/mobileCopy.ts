@@ -117,6 +117,17 @@ export interface MobileCopy {
   torchUnsupportedHint: string;
   tapToFocusHint: string;
   focusCenterBtn: string;
+  cancelUploadBtn: string;
+  sendMusicFileBtn: string;
+  instantVideoRecordOption: string;
+  pickVideoGalleryOption: string;
+  videoQualityLabel: string;
+  sendToAllBtn: string;
+  recipientLabel: string;
+  privateToBadge: string;
+  incomingPreviewLabel: string;
+  typingPreviewLabel: string;
+  sensorSelectLabel: string;
 }
 
 const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 'de', MobileCopy> = {
@@ -230,6 +241,17 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     torchUnsupportedHint: 'برای فعال شدن فلش، دسترسی دوربین را بدهید یا روی گوشی با فلاش پشت اجرا کنید.',
     tapToFocusHint: 'برای تمرکز (فوکوس) وسط صفحه یا روی سوژه بزنید',
     focusCenterBtn: 'تمرکز وسط',
+    cancelUploadBtn: 'لغو ارسال',
+    sendMusicFileBtn: 'موزیک / فایل',
+    instantVideoRecordOption: 'ضبط و ارسال فوری با دوربین',
+    pickVideoGalleryOption: 'انتخاب ویدیو از گالری',
+    videoQualityLabel: 'کیفیت ضبط و ارسال ویدیو',
+    sendToAllBtn: 'ارسال به همه',
+    recipientLabel: 'مخاطب گیرنده:',
+    privateToBadge: 'ارسال اختصاصی',
+    incomingPreviewLabel: 'در حال ارسال برای شما...',
+    typingPreviewLabel: 'در حال نوشتن پیام...',
+    sensorSelectLabel: 'سنسور دوربین پشت گوشی',
   },
   en: {
     installBtn: 'Install Mobile App',
@@ -341,6 +363,17 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     torchUnsupportedHint: 'Allow camera permission or run on a device with a rear LED flash.',
     tapToFocusHint: 'Tap center or anywhere on screen to focus',
     focusCenterBtn: 'Center Focus',
+    cancelUploadBtn: 'Cancel',
+    sendMusicFileBtn: 'Music / File',
+    instantVideoRecordOption: 'Record Live Video Now',
+    pickVideoGalleryOption: 'Choose from Gallery',
+    videoQualityLabel: 'Video Quality',
+    sendToAllBtn: 'Send to All',
+    recipientLabel: 'Recipient:',
+    privateToBadge: 'Private',
+    incomingPreviewLabel: 'Incoming transfer...',
+    typingPreviewLabel: 'Typing live...',
+    sensorSelectLabel: 'Hardware Rear Sensor',
   },
   ar: {
     installBtn: 'تثبيت التطبيق على الجوال',
@@ -452,6 +485,17 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     torchUnsupportedHint: 'اسمح بإذن الكاميرا أو استخدم جهازاً مزوداً بفلاش خلفي.',
     tapToFocusHint: 'المس الشاشة أو الوسط للتركيز',
     focusCenterBtn: 'تركيز الوسط',
+    cancelUploadBtn: 'إلغاء الإرسال',
+    sendMusicFileBtn: 'موسيقى / ملف',
+    instantVideoRecordOption: 'تسجيل فيديو فوري بالكاميرا',
+    pickVideoGalleryOption: 'اختيار من المعرض',
+    videoQualityLabel: 'جودة الفيديو',
+    sendToAllBtn: 'إرسال للجميع',
+    recipientLabel: 'المستلم:',
+    privateToBadge: 'خاص',
+    incomingPreviewLabel: 'جاري الإرسال إليك...',
+    typingPreviewLabel: 'يكتب الآن...',
+    sensorSelectLabel: 'مستشعر الكاميرا الخلفية',
   },
   tr: {
     installBtn: 'Mobil Uygulamayı Yükle',
@@ -563,6 +607,17 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     torchUnsupportedHint: 'Kamera izni verin veya arka flaşlı bir telefonda kullanın.',
     tapToFocusHint: 'Odaklamak için ekrana veya ortaya dokunun',
     focusCenterBtn: 'Merkeze Odakla',
+    cancelUploadBtn: 'İptal Et',
+    sendMusicFileBtn: 'Müzik / Dosya',
+    instantVideoRecordOption: 'Kamerayla Anında Video Çek',
+    pickVideoGalleryOption: 'Galeriden Video Seç',
+    videoQualityLabel: 'Video Kalitesi',
+    sendToAllBtn: 'Herkese Gönder',
+    recipientLabel: 'Alıcı:',
+    privateToBadge: 'Özel',
+    incomingPreviewLabel: 'Size gönderiliyor...',
+    typingPreviewLabel: 'Yazıyor...',
+    sensorSelectLabel: 'Donanım Arka Sensör',
   },
   ru: {
     installBtn: 'Установить на телефон',
@@ -674,6 +729,17 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     torchUnsupportedHint: 'Разрешите доступ к камере или используйте телефон со вспышкой.',
     tapToFocusHint: 'Нажмите на центр или экран для фокусировки',
     focusCenterBtn: 'Фокус в центр',
+    cancelUploadBtn: 'Отменить',
+    sendMusicFileBtn: 'Музыка / Файл',
+    instantVideoRecordOption: 'Снять видео сейчас',
+    pickVideoGalleryOption: 'Выбрать из галереи',
+    videoQualityLabel: 'Качество видео',
+    sendToAllBtn: 'Отправить всем',
+    recipientLabel: 'Получатель:',
+    privateToBadge: 'Лично',
+    incomingPreviewLabel: 'Отправляется вам...',
+    typingPreviewLabel: 'Печатает...',
+    sensorSelectLabel: 'Датчик камеры',
   },
   es: {
     installBtn: 'Instalar en el Móvil',
@@ -785,6 +851,17 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     torchUnsupportedHint: 'Permite acceso a cámara o usa un móvil con flash trasero.',
     tapToFocusHint: 'Toca la pantalla o el centro para enfocar',
     focusCenterBtn: 'Enfocar Centro',
+    cancelUploadBtn: 'Cancelar',
+    sendMusicFileBtn: 'Música / Archivo',
+    instantVideoRecordOption: 'Grabar Video en Vivo',
+    pickVideoGalleryOption: 'Elegir de Galería',
+    videoQualityLabel: 'Calidad de Video',
+    sendToAllBtn: 'Enviar a Todos',
+    recipientLabel: 'Destinatario:',
+    privateToBadge: 'Privado',
+    incomingPreviewLabel: 'Recibiendo envío...',
+    typingPreviewLabel: 'Escribiendo...',
+    sensorSelectLabel: 'Sensor de Cámara',
   },
   fr: {
     installBtn: 'Installer sur Mobile',
@@ -896,6 +973,17 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     torchUnsupportedHint: 'Autorisez la caméra ou utilisez un appareil avec flash arrière.',
     tapToFocusHint: 'Touchez l’écran ou le centre pour faire le point',
     focusCenterBtn: 'Focus Centre',
+    cancelUploadBtn: 'Annuler',
+    sendMusicFileBtn: 'Musique / Fichier',
+    instantVideoRecordOption: 'Filmer et Envoyer',
+    pickVideoGalleryOption: 'Choisir dans Galerie',
+    videoQualityLabel: 'Qualité Vidéo',
+    sendToAllBtn: 'Envoyer à Tous',
+    recipientLabel: 'Destinataire :',
+    privateToBadge: 'Privé',
+    incomingPreviewLabel: 'Réception en cours...',
+    typingPreviewLabel: 'Écrit...',
+    sensorSelectLabel: 'Capteur Caméra',
   },
   de: {
     installBtn: 'Mobil-App Installieren',
@@ -1007,6 +1095,17 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     torchUnsupportedHint: 'Kamerazugriff erlauben oder Gerät mit Rückblitz nutzen.',
     tapToFocusHint: 'Zum Fokussieren auf die Mitte oder den Bildschirm tippen',
     focusCenterBtn: 'Mitte fokussieren',
+    cancelUploadBtn: 'Abbrechen',
+    sendMusicFileBtn: 'Musik / Datei',
+    instantVideoRecordOption: 'Live-Video Aufnehmen',
+    pickVideoGalleryOption: 'Aus Galerie Wählen',
+    videoQualityLabel: 'Videoqualität',
+    sendToAllBtn: 'An Alle Senden',
+    recipientLabel: 'Empfänger:',
+    privateToBadge: 'Privat',
+    incomingPreviewLabel: 'Eingehende Übertragung...',
+    typingPreviewLabel: 'Schreibt...',
+    sensorSelectLabel: 'Kamera-Sensor',
   },
 };
 

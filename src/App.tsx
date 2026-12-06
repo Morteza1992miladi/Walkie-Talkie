@@ -458,6 +458,17 @@ export default function App() {
                 spectrum={intercom.spectrum}
                 receivingFrom={intercom.receivingFrom}
                 uploadProgress={intercom.uploadProgress}
+                incomingTransfers={intercom.incomingTransfers}
+                onCancelUpload={intercom.cancelLargeMediaTransfer}
+                onTypingPreview={(text, targetPeerId) => {
+                  intercom.sendTransferPreview({
+                    transferId: `typing-${intercom.myPeerId || 'self'}`,
+                    kind: 'text',
+                    active: Boolean(text.trim()),
+                    previewText: text,
+                    targetPeerId,
+                  });
+                }}
                 audioSettings={audioSettings}
                 onUpdateAudioSettings={(patch) =>
                   setAudioSettings((prev) => ({ ...prev, ...patch }))
@@ -487,20 +498,20 @@ export default function App() {
                 onStartTalking={intercom.startTalking}
                 onStopTalking={intercom.stopTalking}
                 messages={intercom.messages}
-                onSendText={async (text) => {
-                  await intercom.sendMessage({ kind: 'text', text });
+                onSendText={async (text, targetPeerId) => {
+                  await intercom.sendMessage({ kind: 'text', text, targetPeerId });
                 }}
-                onSendStatus={async (statusCode, label) => {
-                  await intercom.sendMessage({ kind: 'status', statusCode, text: label });
+                onSendStatus={async (statusCode, label, targetPeerId) => {
+                  await intercom.sendMessage({ kind: 'status', statusCode, text: label, targetPeerId });
                 }}
                 onSendSos={async () => {
                   await intercom.sendMessage({ kind: 'sos', text: t.radio.sosButton });
                 }}
-                onSendQuickPhoto={async (imageDataUrl, caption) => {
-                  await intercom.sendMessage({ kind: 'photo', imageDataUrl, caption });
+                onSendQuickPhoto={async (imageDataUrl, caption, targetPeerId) => {
+                  await intercom.sendMessage({ kind: 'photo', imageDataUrl, caption, targetPeerId });
                 }}
-                onSendQuickLargeMedia={async (file, fileName, kind, caption) => {
-                  await intercom.sendLargeMediaFile(file, fileName, kind, caption);
+                onSendQuickLargeMedia={async (file, fileName, kind, caption, targetPeerId) => {
+                  await intercom.sendLargeMediaFile(file, fileName, kind, caption, targetPeerId);
                 }}
                 onLockScreen={() => setScreenLocked(true)}
                 radarPeers={intercom.radarPeers}

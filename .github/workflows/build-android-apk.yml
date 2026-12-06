@@ -886,8 +886,10 @@ jobs:
                   CameraManager cm = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
                   if (cm == null) return "{}";
                   JSONArray arr = new JSONArray();
+                  ArrayList<String> openableIds = new ArrayList<>();
                   ArrayList<String> allIds = new ArrayList<>();
                   for (String id : cm.getCameraIdList()) {
+                    if (!openableIds.contains(id)) openableIds.add(id);
                     if (!allIds.contains(id)) allIds.add(id);
                   }
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -904,7 +906,7 @@ jobs:
                   String standardId = null;
                   String wideId = null;
                   String macroId = null;
-                  int bestStandardArea = -1;
+                  int bestStandardScore = -1;
                   float minWideFocal = Float.MAX_VALUE;
                   float maxMacroDiopter = 0f;
 
@@ -914,6 +916,7 @@ jobs:
                       Integer facing = cc.get(CameraCharacteristics.LENS_FACING);
                       if (facing == null || facing != CameraCharacteristics.LENS_FACING_BACK) continue;
 
+                      boolean isWebOpenable = openableIds.contains(id);
                       float[] focals = cc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
                       float focal = (focals != null && focals.length > 0) ? focals[0] : 4.0f;
                       Float minFocusObj = cc.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
@@ -947,6 +950,7 @@ jobs:
 
                       JSONObject item = new JSONObject();
                       item.put("id", id);
+                      item.put("webOpenable", isWebOpenable);
                       item.put("focalLength", focal);
                       item.put("minFocusDistance", minFocus);
                       item.put("maxWidth", maxW);
@@ -957,54 +961,65 @@ jobs:
                       arr.put(item);
 
                       int area = maxW * maxH;
-                      if (area > bestStandardArea) {
-                        bestStandardArea = area;
+                      // Standard main sensor prefers webOpenable IDs with highest resolution + torch
+                      int stdScore = (isWebOpenable ? 1_000_000_000 : 0) + (hasTorch ? 50_000_000 : 0) + area;
+                      if (stdScore > bestStandardScore) {
+                        bestStandardScore = stdScore;
                         standardId = id;
                       }
-                      if (focal < minWideFocal && area >= 1_900_000) {
-                        minWideFocal = focal;
-                        wideId = id;
+                      // Dedicated ultra-wide sensor: prefer openable camera with smallest focal length or minZoom < 0.9
+                      if (isWebOpenable && ((focal < minWideFocal && area >= 1_900_000) || minZ < 0.9f)) {
+                        if (focal < minWideFocal || (minZ < 0.9f && wideId == null)) {
+                          minWideFocal = focal;
+                          wideId = id;
+                        }
                       }
-                      if (minFocus > maxMacroDiopter) {
+                      if (isWebOpenable && minFocus > maxMacroDiopter) {
                         maxMacroDiopter = minFocus;
                         macroId = id;
                       }
                     } catch (Exception ignored) {}
                   }
 
+                  // Refine separate webOpenable Ultra-Wide if camera0 had logical zoom AND camera2 is openable ultra-wide
                   if (arr.length() >= 2) {
-                    String dedicatedMacro = null;
+                    float smallestFocal = Float.MAX_VALUE;
+                    String openableWide = null;
                     for (int i = 0; i < arr.length(); i++) {
                       JSONObject obj = arr.getJSONObject(i);
+                      if (!obj.optBoolean("webOpenable", false)) continue;
                       String cid = obj.getString("id");
+                      double fl = obj.optDouble("focalLength", 4.0);
+                      int area = obj.getInt("maxWidth") * obj.getInt("maxHeight");
+                      if (!cid.equals(standardId) && fl <= 3.5 && area >= 1_900_000 && fl < smallestFocal) {
+                        smallestFocal = (float) fl;
+                        openableWide = cid;
+                      }
+                    }
+                    if (openableWide != null) {
+                      wideId = openableWide;
+                    }
+
+                    // Dedicated Macro camera: prefer webOpenable non-standard/non-wide with close focus or 2MP-5MP macro sensor
+                    String dedicatedMacro = null;
+                    double bestMacroScore = -1.0;
+                    for (int i = 0; i < arr.length(); i++) {
+                      JSONObject obj = arr.getJSONObject(i);
+                      if (!obj.optBoolean("webOpenable", false)) continue;
+                      String cid = obj.getString("id");
+                      if (cid.equals(standardId) || cid.equals(wideId)) continue;
                       int w = obj.getInt("maxWidth");
                       double mfd = obj.optDouble("minFocusDistance", 0.0);
-                      if (!cid.equals(standardId) && !cid.equals(wideId) && (mfd >= 8.0 || w <= 2560)) {
-                        dedicatedMacro = cid;
-                        break;
+                      if (mfd >= 5.0 || (w >= 1200 && w <= 2592)) {
+                        double score = mfd * 100.0 + (w <= 2592 ? 50.0 : 0.0);
+                        if (score > bestMacroScore) {
+                          bestMacroScore = score;
+                          dedicatedMacro = cid;
+                        }
                       }
                     }
                     if (dedicatedMacro != null) {
                       macroId = dedicatedMacro;
-                    } else if (macroId != null && macroId.equals(standardId) && arr.length() >= 3) {
-                      for (int i = 0; i < arr.length(); i++) {
-                        JSONObject obj = arr.getJSONObject(i);
-                        String cid = obj.getString("id");
-                        if (!cid.equals(standardId) && !cid.equals(wideId)) {
-                          macroId = cid;
-                          break;
-                        }
-                      }
-                    }
-                  }
-                  if (wideId != null && wideId.equals(standardId) && arr.length() >= 2) {
-                    for (int i = 0; i < arr.length(); i++) {
-                      JSONObject obj = arr.getJSONObject(i);
-                      String cid = obj.getString("id");
-                      if (!cid.equals(standardId) && obj.getDouble("focalLength") <= 3.5) {
-                        wideId = cid;
-                        break;
-                      }
                     }
                   }
 

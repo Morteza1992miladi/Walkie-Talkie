@@ -125,17 +125,38 @@ export interface CallHistoryEntry {
   hadVideo: boolean;
 }
 
-export interface ChannelMessage {
-  id: string;
-  kind: 'photo' | 'video' | 'text' | 'sos' | 'status';
+export interface IncomingTransferPreview {
+  transferId: string;
   senderId: string;
   senderName: string;
   senderAvatar?: string;
+  kind: 'text' | 'photo' | 'video' | 'audio' | 'file';
+  fileName?: string;
+  fileSize?: number;
+  thumbnailDataUrl?: string;
+  previewText?: string;
+  percent: number;
+  receivedChunks: number;
+  totalChunks: number;
+  isPrivate?: boolean;
+  startedAt: number;
+}
+
+export interface ChannelMessage {
+  id: string;
+  kind: 'photo' | 'video' | 'audio' | 'file' | 'text' | 'sos' | 'status';
+  senderId: string;
+  senderName: string;
+  senderAvatar?: string;
+  targetPeerId?: string;
+  targetPeerName?: string;
   timestamp: number;
   isSelf: boolean;
   text?: string;
   imageDataUrl?: string;
   videoDataUrl?: string;
+  audioDataUrl?: string;
+  fileDataUrl?: string;
   fileName?: string;
   fileSize?: number;
   caption?: string;

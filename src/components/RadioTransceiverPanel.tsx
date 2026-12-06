@@ -8,6 +8,7 @@ import {
   Crosshair,
   Eye,
   EyeOff,
+  FilePlus2,
   Film,
   Flashlight,
   Globe,
@@ -46,6 +47,7 @@ import type {
   CameraSettings,
   ChannelMessage,
   FlashMode,
+  IncomingTransferPreview,
   LensMode,
   PeerInfo,
   RadarPeer,
@@ -142,6 +144,9 @@ interface RadioTransceiverPanelProps {
   spectrum: number[];
   receivingFrom: string | null;
   uploadProgress: number | null;
+  incomingTransfers: IncomingTransferPreview[];
+  onCancelUpload: () => void;
+  onTypingPreview: (text: string, targetPeerId?: string) => void;
   audioSettings: AudioSettings;
   onUpdateAudioSettings: (patch: Partial<AudioSettings>) => void;
   cameraSettings: CameraSettings;
@@ -162,15 +167,16 @@ interface RadioTransceiverPanelProps {
   onStartTalking: () => Promise<void>;
   onStopTalking: () => void;
   messages: ChannelMessage[];
-  onSendText: (text: string) => Promise<void>;
-  onSendStatus: (statusCode: string, label: string) => Promise<void>;
+  onSendText: (text: string, targetPeerId?: string) => Promise<void>;
+  onSendStatus: (statusCode: string, label: string, targetPeerId?: string) => Promise<void>;
   onSendSos: () => Promise<void>;
-  onSendQuickPhoto: (imageDataUrl: string, caption?: string) => Promise<void>;
+  onSendQuickPhoto: (imageDataUrl: string, caption?: string, targetPeerId?: string) => Promise<void>;
   onSendQuickLargeMedia: (
     file: Blob,
     fileName: string,
-    kind: 'video' | 'photo',
+    kind: 'video' | 'photo' | 'audio' | 'file',
     caption?: string,
+    targetPeerId?: string,
   ) => Promise<void>;
   onLockScreen: () => void;
   // Radar & Hotspot direct pairing props right on Screen 1
@@ -237,6 +243,9 @@ export function RadioTransceiverPanel({
   spectrum,
   receivingFrom,
   uploadProgress,
+  incomingTransfers,
+  onCancelUpload,
+  onTypingPreview,
   audioSettings,
   onUpdateAudioSettings,
   cameraSettings,
@@ -299,6 +308,7 @@ export function RadioTransceiverPanel({
   const [quickMediaBusy, setQuickMediaBusy] = useState(false);
   const [mediaSendError, setMediaSendError] = useState<string | null>(null);
   const [ringSentId, setRingSentId] = useState<string | null>(null);
+  const [selectedTargetPeerId, setSelectedTargetPeerId] = useState<string>('all');
   const [customStatuses, setCustomStatuses] = useState<string[]>(() => {
     try {
       const saved = localStorage.getItem('wavelink_custom_statuses');
@@ -316,6 +326,7 @@ export function RadioTransceiverPanel({
 
   // Embedded Quick Camera & Video Capture Modal state
   const [cameraModalOpen, setCameraModalOpen] = useState(false);
+  const [cameraModalIntent, setCameraModalIntent] = useState<'camera' | 'video'>('camera');
   const [cameraStreamActive, setCameraStreamActive] = useState(false);
   const [cameraFacing, setCameraFacing] = useState<'environment' | 'user'>('environment');
   const [cameraError, setCameraError] = useState<string | null>(null);
@@ -351,6 +362,7 @@ export function RadioTransceiverPanel({
 
   const quickPhotoInputRef = useRef<HTMLInputElement | null>(null);
   const quickVideoInputRef = useRef<HTMLInputElement | null>(null);
+  const quickFileInputRef = useRef<HTMLInputElement | null>(null);
   const camVideoRef = useRef<HTMLVideoElement | null>(null);
   const camStreamRef = useRef<MediaStream | null>(null);
   const camRecorderRef = useRef<MediaRecorder | null>(null);
@@ -370,6 +382,17 @@ export function RadioTransceiverPanel({
   useEffect(() => {
     if (passcode) setInputPass(passcode);
   }, [passcode]);
+
+  useEffect(() => {
+    if (selectedTargetPeerId !== 'all' && !peers.some((p) => p.peerId === selectedTargetPeerId)) {
+      setSelectedTargetPeerId('all');
+    }
+  }, [peers, selectedTargetPeerId]);
+
+  const activeTargetPeerId = selectedTargetPeerId === 'all' ? undefined : selectedTargetPeerId;
+  const activeTargetPeerName = activeTargetPeerId
+    ? peers.find((p) => p.peerId === activeTargetPeerId)?.deviceName
+    : undefined;
 
   const checkInternetConnectivity = useCallback(async () => {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -536,9 +559,6 @@ export function RadioTransceiverPanel({
   }, [checkInternetConnectivity, mode, refreshLanNetworkStatus]);
 
   const effectiveZoom = useMemo(() => {
-    if (cameraSettings.lensMode === 'macro') {
-      return Math.max(3.5, cameraSettings.zoomLevel);
-    }
     if (cameraSettings.lensMode === 'wide') {
       return camZoomRange.min < 0.99 ? camZoomRange.min : 1.0;
     }
@@ -656,7 +676,7 @@ export function RadioTransceiverPanel({
           lensMode: activeLens,
           zoomLevel: cameraSettings.zoomLevel,
           torchEnabled: facing === 'environment' && activeFlashMode === 'always-on',
-          preferTorch: facing === 'environment' && activeFlashMode !== 'off',
+          preferTorch: facing === 'environment' && activeFlashMode === 'always-on',
           resolutionPreset: activeRes,
           customRearDeviceId: customId,
           purpose: 'capture',
@@ -777,7 +797,7 @@ export function RadioTransceiverPanel({
   };
 
   const handleSelectLensMode = (nextLens: LensMode) => {
-    const nextZoom = nextLens === 'macro' ? Math.max(3.5, cameraSettings.zoomLevel) : 1.0;
+    const nextZoom = 1.0;
     onUpdateCameraSettings({ lensMode: nextLens, zoomLevel: nextZoom, customRearDeviceId: undefined });
     // Always switch to Rear Main Cameras whenever Wide or Macro is selected (they live on the rear array)
     if (nextLens !== 'standard' && callFacingMode !== 'environment') {
@@ -884,7 +904,7 @@ export function RadioTransceiverPanel({
         lensMode: cameraSettings.lensMode,
         zoomLevel: cameraSettings.zoomLevel,
         torchEnabled: torchAtStart,
-        preferTorch: cameraFacing === 'environment' && activeFlashMode !== 'off',
+        preferTorch: cameraFacing === 'environment' && activeFlashMode === 'always-on',
         resolutionPreset: activeResolutionPreset,
         customRearDeviceId: cameraSettings.customRearDeviceId,
         purpose: 'capture',
@@ -914,7 +934,7 @@ export function RadioTransceiverPanel({
       liveDigitalCropZoomRef.current = initialDigitalCrop;
 
       let recordStream: MediaStream = res.stream;
-      if (cameraSettings.lensMode === 'macro' || initialDigitalCrop > 1.15) {
+      if (initialDigitalCrop > 1.15) {
         try {
           const srcVideo = document.createElement('video');
           srcVideo.muted = true;
@@ -1033,9 +1053,15 @@ export function RadioTransceiverPanel({
     try {
       const cap = quickCaption.trim() || undefined;
       if (capturedPhoto) {
-        await onSendQuickPhoto(capturedPhoto, cap);
+        await onSendQuickPhoto(capturedPhoto, cap, activeTargetPeerId);
       } else if (capturedVideoBlob) {
-        await onSendQuickLargeMedia(capturedVideoBlob, capturedVideoName, 'video', cap);
+        await onSendQuickLargeMedia(
+          capturedVideoBlob,
+          capturedVideoName,
+          'video',
+          cap,
+          activeTargetPeerId,
+        );
       }
       closeCameraModal();
     } catch {
@@ -1058,9 +1084,7 @@ export function RadioTransceiverPanel({
   const cssCallPreviewScale =
     cameraSettings.lensMode === 'wide'
       ? 1
-      : cameraSettings.lensMode === 'macro'
-        ? Math.max(1, Math.max(3.5, cameraSettings.zoomLevel) / appliedCallHwZoom)
-        : 1;
+      : Math.max(1, (cameraSettings.zoomLevel || 1) / appliedCallHwZoom);
 
   const triggerViewfinderFocus = useCallback(
     async (
@@ -1140,7 +1164,7 @@ export function RadioTransceiverPanel({
     setQuickMediaBusy(true);
     try {
       const dataUrl = await compressFileToDataUrl(file, 1920, 0.9);
-      await onSendQuickPhoto(dataUrl);
+      await onSendQuickPhoto(dataUrl, undefined, activeTargetPeerId);
     } catch {
       setMediaSendError(mobileCopy.videoTooLarge);
     } finally {
@@ -1160,7 +1184,53 @@ export function RadioTransceiverPanel({
     setMediaSendError(null);
     setQuickMediaBusy(true);
     try {
-      await onSendQuickLargeMedia(file, file.name || `video-${Date.now()}.mp4`, 'video');
+      await onSendQuickLargeMedia(
+        file,
+        file.name || `video-${Date.now()}.mp4`,
+        'video',
+        undefined,
+        activeTargetPeerId,
+      );
+    } catch {
+      setMediaSendError(mobileCopy.videoTooLarge);
+    } finally {
+      setQuickMediaBusy(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleQuickMusicFilePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!isLinkReady) {
+      setMediaSendError(t.radio.connectFirstHint);
+      e.target.value = '';
+      return;
+    }
+    const lowerName = file.name.toLowerCase();
+    const isAudio =
+      file.type.startsWith('audio/') ||
+      /\.(mp3|wav|ogg|m4a|aac|flac|opus)$/.test(lowerName);
+    const isImage = file.type.startsWith('image/');
+    const isVideo = file.type.startsWith('video/');
+    const detectedKind: 'audio' | 'photo' | 'video' | 'file' = isAudio
+      ? 'audio'
+      : isImage
+        ? 'photo'
+        : isVideo
+          ? 'video'
+          : 'file';
+
+    setMediaSendError(null);
+    setQuickMediaBusy(true);
+    try {
+      await onSendQuickLargeMedia(
+        file,
+        file.name || `file-${Date.now()}`,
+        detectedKind,
+        undefined,
+        activeTargetPeerId,
+      );
     } catch {
       setMediaSendError(mobileCopy.videoTooLarge);
     } finally {
@@ -1845,7 +1915,9 @@ export function RadioTransceiverPanel({
                     stream={localVideoStream}
                     muted
                     className={`w-full max-h-[280px] opacity-90 ${
-                      cameraSettings.lensMode === 'wide' ? 'object-contain' : 'object-cover'
+                      cameraSettings.lensMode === 'wide' || cameraSettings.lensMode === 'macro'
+                        ? 'object-contain'
+                        : 'object-cover'
                     }`}
                   />
                 </div>
@@ -1907,7 +1979,9 @@ export function RadioTransceiverPanel({
                   stream={localVideoStream}
                   muted
                   className={`w-full h-full ${
-                    cameraSettings.lensMode === 'wide' ? 'object-contain' : 'object-cover'
+                    cameraSettings.lensMode === 'wide' || cameraSettings.lensMode === 'macro'
+                      ? 'object-contain'
+                      : 'object-cover'
                   }`}
                 />
               </div>
@@ -2142,7 +2216,324 @@ export function RadioTransceiverPanel({
           </div>
         </div>
 
-        {/* Dedicated Flashlight Dark-Signaling & Pattern Deck right beneath Phone Call / PTT */}
+        {/* Recipient Selector (Individual Peer OR Broadcast to All) + Media Actions + Encrypted Feed — ABOVE Flashlight */}
+        <div className="w-full flex flex-col gap-2.5">
+          {peers.length > 0 ? (
+            <div className="w-full rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700/70 p-2.5 flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                <span className="flex items-center gap-1.5">
+                  <Users className="w-3.5 h-3.5 text-orange-600" />
+                  <span>{mobileCopy.recipientLabel}</span>
+                </span>
+                {activeTargetPeerName ? (
+                  <span className="text-orange-600 dark:text-orange-400 truncate">
+                    {mobileCopy.privateToBadge}: {activeTargetPeerName}
+                  </span>
+                ) : (
+                  <span className="text-emerald-700 dark:text-emerald-400">
+                    {mobileCopy.sendToAllBtn} ({peers.length})
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                <button
+                  type="button"
+                  onClick={() => setSelectedTargetPeerId('all')}
+                  className={`min-h-[38px] px-3 py-1 rounded-xl text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-all ${
+                    selectedTargetPeerId === 'all'
+                      ? 'bg-orange-600 text-white shadow-sm'
+                      : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+                  }`}
+                >
+                  <Users className="w-3.5 h-3.5" />
+                  <span>
+                    {mobileCopy.sendToAllBtn} ({peers.length})
+                  </span>
+                </button>
+                {peers.map((peer) => {
+                  const isSel = selectedTargetPeerId === peer.peerId;
+                  return (
+                    <button
+                      key={peer.peerId}
+                      type="button"
+                      onClick={() => setSelectedTargetPeerId(peer.peerId)}
+                      className={`min-h-[38px] px-2.5 py-1 rounded-xl text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-all ${
+                        isSel
+                          ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 shadow-sm'
+                          : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+                      }`}
+                    >
+                      {peer.avatarDataUrl ? (
+                        <img
+                          src={peer.avatarDataUrl}
+                          alt={peer.deviceName}
+                          className="w-5 h-5 rounded-full object-cover shrink-0"
+                        />
+                      ) : (
+                        <User className="w-3.5 h-3.5 text-orange-500 shrink-0" />
+                      )}
+                      <span className="max-w-[120px] truncate">{peer.deviceName}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+
+          <div className="w-full grid grid-cols-2 sm:grid-cols-4 gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setMediaSendError(null);
+                setCameraModalIntent('camera');
+                void startCameraStream(cameraFacing);
+              }}
+              className="min-h-[44px] px-2.5 py-2 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 font-bold text-xs flex items-center justify-center gap-1.5 transition-all active:scale-95 whitespace-nowrap"
+            >
+              <Camera className="w-4 h-4 text-orange-500 shrink-0" />
+              <span className="truncate">{mobileCopy.quickCamera}</span>
+            </button>
+            <button
+              type="button"
+              disabled={quickMediaBusy}
+              onClick={() => {
+                if (!isLinkReady) {
+                  setMediaSendError(t.radio.connectFirstHint);
+                  return;
+                }
+                setMediaSendError(null);
+                quickPhotoInputRef.current?.click();
+              }}
+              className="min-h-[44px] px-2.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-50 text-slate-900 dark:text-slate-100 font-bold text-xs flex items-center justify-center gap-1.5 transition-all active:scale-95 whitespace-nowrap"
+            >
+              <ImagePlus className="w-4 h-4 text-orange-600 shrink-0" />
+              <span className="truncate">{t.media.uploadPhoto}</span>
+            </button>
+            <button
+              type="button"
+              disabled={quickMediaBusy}
+              onClick={() => {
+                setMediaSendError(null);
+                setCameraModalIntent('video');
+                const rearFacing: 'environment' | 'user' = 'environment';
+                setCameraFacing(rearFacing);
+                void startCameraStream(rearFacing);
+              }}
+              className="min-h-[44px] px-2.5 py-2 rounded-xl bg-orange-600 hover:bg-orange-700 disabled:opacity-50 text-white font-bold text-xs flex items-center justify-center gap-1.5 transition-all active:scale-95 whitespace-nowrap shadow-sm"
+            >
+              <Film className="w-4 h-4 shrink-0" />
+              <span className="truncate">{mobileCopy.sendVideoBtn}</span>
+            </button>
+            <button
+              type="button"
+              disabled={quickMediaBusy}
+              onClick={() => {
+                if (!isLinkReady) {
+                  setMediaSendError(t.radio.connectFirstHint);
+                  return;
+                }
+                setMediaSendError(null);
+                quickFileInputRef.current?.click();
+              }}
+              className="min-h-[44px] px-2.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-50 text-slate-900 dark:text-slate-100 font-bold text-xs flex items-center justify-center gap-1.5 transition-all active:scale-95 whitespace-nowrap"
+            >
+              <FilePlus2 className="w-4 h-4 text-orange-600 shrink-0" />
+              <span className="truncate">{mobileCopy.sendMusicFileBtn}</span>
+            </button>
+            <input
+              ref={quickPhotoInputRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={handleQuickPhotoPick}
+            />
+            <input
+              ref={quickVideoInputRef}
+              type="file"
+              accept="video/*,.mp4,.mov,.webm,.mkv,.3gp"
+              className="hidden"
+              onChange={handleQuickVideoPick}
+            />
+            <input
+              ref={quickFileInputRef}
+              type="file"
+              accept="audio/*,.mp3,.wav,.ogg,.m4a,.aac,.flac,.pdf,.zip,.rar,.doc,.docx,.txt,.apk,*/*"
+              className="hidden"
+              onChange={handleQuickMusicFilePick}
+            />
+          </div>
+
+          {uploadProgress !== null ? (
+            <div className="w-full rounded-xl bg-orange-50 dark:bg-orange-950/30 border border-orange-200 dark:border-orange-900/50 px-3 py-2 flex flex-col gap-1.5">
+              <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-orange-700 dark:text-orange-400">
+                <span className="truncate">{mobileCopy.uploadingMediaProgress}</span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="font-mono tabular-nums">{uploadProgress}%</span>
+                  <button
+                    type="button"
+                    onClick={onCancelUpload}
+                    className="min-h-[30px] px-2.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-bold flex items-center gap-1 whitespace-nowrap"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>{mobileCopy.cancelUploadBtn}</span>
+                  </button>
+                </div>
+              </div>
+              <div className="h-1.5 w-full bg-orange-200 dark:bg-slate-800 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-orange-600 transition-all duration-150"
+                  style={{ width: `${uploadProgress}%` }}
+                />
+              </div>
+            </div>
+          ) : null}
+
+          {mediaSendError ? (
+            <div className="w-full text-[11px] font-semibold text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/50 rounded-xl px-3 py-1.5 flex items-center justify-between gap-2">
+              <span>{mediaSendError}</span>
+              <button
+                type="button"
+                onClick={() => setMediaSendError(null)}
+                className="text-amber-600 dark:text-amber-400"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          ) : null}
+        </div>
+
+        {/* Full Encrypted Text Message Composer + Live Receiver Previews + Feed Right Inside Radio Tab */}
+        <CameraMediaPanel
+          embedded
+          t={t}
+          mobileCopy={mobileCopy}
+          isConnected={isLinkReady}
+          messages={messages}
+          incomingTransfers={incomingTransfers}
+          uploadProgress={uploadProgress}
+          onCancelUpload={onCancelUpload}
+          onTypingPreview={(txt) => onTypingPreview(txt, activeTargetPeerId)}
+          targetBadgeLabel={activeTargetPeerName}
+          onSendText={(text) => onSendText(text, activeTargetPeerId)}
+        />
+
+        {micError ? (
+          <p className="text-xs text-red-600 dark:text-red-400 text-center max-w-xs">
+            {t.radio.micPermissionError}
+          </p>
+        ) : !isLinkReady ? (
+          <p className="text-xs text-slate-500 dark:text-slate-400 text-center max-w-xs">
+            {t.radio.connectFirstHint}
+          </p>
+        ) : null}
+
+        {/* User-Created Deletable Field Statuses + Emergency SOS */}
+        <div className="w-full pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-col gap-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+              {t.radio.quickStatusTitle}
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setCreatingStatus((v) => !v)}
+                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 font-bold text-xs flex items-center gap-1 transition-colors whitespace-nowrap"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>{t.dir === 'rtl' ? 'ایجاد وضعیت' : 'Create Status'}</span>
+              </button>
+              {!sosPending ? (
+                <button
+                  type="button"
+                  disabled={!isLinkReady}
+                  onClick={() => setSosPending(true)}
+                  className="min-h-[38px] px-3 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-40 text-white font-bold text-xs flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  <span>{t.radio.sosButton}</span>
+                </button>
+              ) : (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSosPending(false);
+                      triggerHaptic([80, 40, 80]);
+                      void onSendSos();
+                    }}
+                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-red-600 text-white font-bold text-xs"
+                  >
+                    {t.radio.sosConfirm}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSosPending(false)}
+                    className="min-h-[38px] px-2.5 py-1.5 rounded-xl bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-semibold"
+                  >
+                    ✕
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {creatingStatus ? (
+            <form onSubmit={handleAddCustomStatus} className="flex items-center gap-1.5">
+              <input
+                type="text"
+                value={newStatusDraft}
+                onChange={(e) => setNewStatusDraft(e.target.value)}
+                placeholder={t.dir === 'rtl' ? 'متن وضعیت دلخواه را بنویسید...' : 'Type your custom status...'}
+                maxLength={60}
+                autoFocus
+                className="flex-1 min-h-[38px] px-3 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
+              />
+              <button
+                type="submit"
+                disabled={!newStatusDraft.trim()}
+                className="min-h-[38px] px-3.5 rounded-xl bg-orange-600 hover:bg-orange-700 disabled:opacity-40 text-white text-xs font-bold whitespace-nowrap"
+              >
+                {t.dir === 'rtl' ? 'ذخیره' : 'Save'}
+              </button>
+            </form>
+          ) : null}
+
+          {customStatuses.length > 0 ? (
+            <div className="flex flex-wrap gap-2">
+              {customStatuses.map((label) => (
+                <div
+                  key={label}
+                  className="inline-flex items-center rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 overflow-hidden"
+                >
+                  <button
+                    type="button"
+                    disabled={!isLinkReady}
+                    onClick={() => void onSendStatus('custom', label, activeTargetPeerId)}
+                    className="min-h-[38px] px-3 py-1.5 hover:bg-slate-200 dark:hover:bg-slate-700 active:scale-[0.97] disabled:opacity-40 text-slate-800 dark:text-slate-200 text-xs font-semibold transition-all whitespace-nowrap"
+                  >
+                    {label}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteCustomStatus(label)}
+                    className="min-h-[38px] px-2 text-slate-400 hover:text-red-600 dark:hover:text-red-400 border-s border-slate-200 dark:border-slate-700 flex items-center justify-center"
+                    aria-label={t.dir === 'rtl' ? 'حذف وضعیت' : 'Delete status'}
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="text-[11px] text-slate-400 dark:text-slate-500">
+              {t.dir === 'rtl'
+                ? 'وضعیتی ثبت نشده است. با دکمه «ایجاد وضعیت» متن دلخواه خود را بسازید.'
+                : 'No custom statuses saved yet. Tap Create Status to add one.'}
+            </p>
+          )}
+        </div>
+
+        {/* Dedicated Flashlight Dark-Signaling & Pattern Deck BELOW Photo/Video/Text Card */}
         <div className="w-full rounded-2xl bg-slate-900 dark:bg-slate-950 text-white border border-slate-700 dark:border-slate-800 p-3 flex flex-col gap-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
@@ -2321,224 +2712,6 @@ export function RadioTransceiverPanel({
             </button>
           </div>
         </div>
-
-        {/* Direct Field Media Actions Right on Screen 1: Camera / Gallery Photo / Unlimited Video */}
-        <div className="w-full flex flex-col gap-2">
-          <div className="w-full grid grid-cols-3 gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                setMediaSendError(null);
-                void startCameraStream(cameraFacing);
-              }}
-              className="min-h-[44px] px-2.5 py-2 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 font-bold text-xs flex items-center justify-center gap-1.5 transition-all active:scale-95 whitespace-nowrap"
-            >
-              <Camera className="w-4 h-4 text-orange-500 shrink-0" />
-              <span className="truncate">{mobileCopy.quickCamera}</span>
-            </button>
-            <button
-              type="button"
-              disabled={quickMediaBusy}
-              onClick={() => {
-                if (!isLinkReady) {
-                  setMediaSendError(t.radio.connectFirstHint);
-                  return;
-                }
-                setMediaSendError(null);
-                quickPhotoInputRef.current?.click();
-              }}
-              className="min-h-[44px] px-2.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-50 text-slate-900 dark:text-slate-100 font-bold text-xs flex items-center justify-center gap-1.5 transition-all active:scale-95 whitespace-nowrap"
-            >
-              <ImagePlus className="w-4 h-4 text-orange-600 shrink-0" />
-              <span className="truncate">{t.media.uploadPhoto}</span>
-            </button>
-            <button
-              type="button"
-              disabled={quickMediaBusy}
-              onClick={() => {
-                if (!isLinkReady) {
-                  setMediaSendError(t.radio.connectFirstHint);
-                  return;
-                }
-                setMediaSendError(null);
-                quickVideoInputRef.current?.click();
-              }}
-              className="min-h-[44px] px-2.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-50 text-slate-900 dark:text-slate-100 font-bold text-xs flex items-center justify-center gap-1.5 transition-all active:scale-95 whitespace-nowrap"
-            >
-              <Film className="w-4 h-4 text-orange-600 shrink-0" />
-              <span className="truncate">{mobileCopy.sendVideoBtn}</span>
-            </button>
-            <input
-              ref={quickPhotoInputRef}
-              type="file"
-              accept="image/*"
-              className="hidden"
-              onChange={handleQuickPhotoPick}
-            />
-            <input
-              ref={quickVideoInputRef}
-              type="file"
-              accept="video/*,.mp4,.mov,.webm,.mkv,.3gp"
-              className="hidden"
-              onChange={handleQuickVideoPick}
-            />
-          </div>
-
-          {uploadProgress !== null ? (
-            <div className="w-full rounded-xl bg-orange-50 dark:bg-orange-950/30 border border-orange-200 dark:border-orange-900/50 px-3 py-2 flex flex-col gap-1">
-              <div className="flex items-center justify-between text-[11px] font-bold text-orange-700 dark:text-orange-400">
-                <span>{mobileCopy.uploadingMediaProgress}</span>
-                <span className="font-mono tabular-nums">{uploadProgress}%</span>
-              </div>
-              <div className="h-1.5 w-full bg-orange-200 dark:bg-slate-800 rounded-full overflow-hidden">
-                <div
-                  className="h-full bg-orange-600 transition-all duration-150"
-                  style={{ width: `${uploadProgress}%` }}
-                />
-              </div>
-            </div>
-          ) : null}
-
-          {mediaSendError ? (
-            <div className="w-full text-[11px] font-semibold text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/50 rounded-xl px-3 py-1.5 flex items-center justify-between gap-2">
-              <span>{mediaSendError}</span>
-              <button
-                type="button"
-                onClick={() => setMediaSendError(null)}
-                className="text-amber-600 dark:text-amber-400"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          ) : null}
-        </div>
-
-        {/* Full Encrypted Text Message Composer + Feed Right Inside Radio Tab */}
-        <CameraMediaPanel
-          embedded
-          t={t}
-          mobileCopy={mobileCopy}
-          isConnected={isLinkReady}
-          messages={messages}
-          uploadProgress={uploadProgress}
-          onSendText={onSendText}
-        />
-
-        {micError ? (
-          <p className="text-xs text-red-600 dark:text-red-400 text-center max-w-xs">
-            {t.radio.micPermissionError}
-          </p>
-        ) : !isLinkReady ? (
-          <p className="text-xs text-slate-500 dark:text-slate-400 text-center max-w-xs">
-            {t.radio.connectFirstHint}
-          </p>
-        ) : null}
-
-        {/* User-Created Deletable Field Statuses + Emergency SOS */}
-        <div className="w-full pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-col gap-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-              {t.radio.quickStatusTitle}
-            </span>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setCreatingStatus((v) => !v)}
-                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 font-bold text-xs flex items-center gap-1 transition-colors whitespace-nowrap"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>{t.dir === 'rtl' ? 'ایجاد وضعیت' : 'Create Status'}</span>
-              </button>
-              {!sosPending ? (
-                <button
-                  type="button"
-                  disabled={!isLinkReady}
-                  onClick={() => setSosPending(true)}
-                  className="min-h-[38px] px-3 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-40 text-white font-bold text-xs flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-                >
-                  <AlertTriangle className="w-3.5 h-3.5" />
-                  <span>{t.radio.sosButton}</span>
-                </button>
-              ) : (
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSosPending(false);
-                      triggerHaptic([80, 40, 80]);
-                      void onSendSos();
-                    }}
-                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-red-600 text-white font-bold text-xs"
-                  >
-                    {t.radio.sosConfirm}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSosPending(false)}
-                    className="min-h-[38px] px-2.5 py-1.5 rounded-xl bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-semibold"
-                  >
-                    ✕
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-
-          {creatingStatus ? (
-            <form onSubmit={handleAddCustomStatus} className="flex items-center gap-1.5">
-              <input
-                type="text"
-                value={newStatusDraft}
-                onChange={(e) => setNewStatusDraft(e.target.value)}
-                placeholder={t.dir === 'rtl' ? 'متن وضعیت دلخواه را بنویسید...' : 'Type your custom status...'}
-                maxLength={60}
-                autoFocus
-                className="flex-1 min-h-[38px] px-3 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
-              />
-              <button
-                type="submit"
-                disabled={!newStatusDraft.trim()}
-                className="min-h-[38px] px-3.5 rounded-xl bg-orange-600 hover:bg-orange-700 disabled:opacity-40 text-white text-xs font-bold whitespace-nowrap"
-              >
-                {t.dir === 'rtl' ? 'ذخیره' : 'Save'}
-              </button>
-            </form>
-          ) : null}
-
-          {customStatuses.length > 0 ? (
-            <div className="flex flex-wrap gap-2">
-              {customStatuses.map((label) => (
-                <div
-                  key={label}
-                  className="inline-flex items-center rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 overflow-hidden"
-                >
-                  <button
-                    type="button"
-                    disabled={!isLinkReady}
-                    onClick={() => void onSendStatus('custom', label)}
-                    className="min-h-[38px] px-3 py-1.5 hover:bg-slate-200 dark:hover:bg-slate-700 active:scale-[0.97] disabled:opacity-40 text-slate-800 dark:text-slate-200 text-xs font-semibold transition-all whitespace-nowrap"
-                  >
-                    {label}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleDeleteCustomStatus(label)}
-                    className="min-h-[38px] px-2 text-slate-400 hover:text-red-600 dark:hover:text-red-400 border-s border-slate-200 dark:border-slate-700 flex items-center justify-center"
-                    aria-label={t.dir === 'rtl' ? 'حذف وضعیت' : 'Delete status'}
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <p className="text-[11px] text-slate-400 dark:text-slate-500">
-              {t.dir === 'rtl'
-                ? 'وضعیتی ثبت نشده است. با دکمه «ایجاد وضعیت» متن دلخواه خود را بسازید.'
-                : 'No custom statuses saved yet. Tap Create Status to add one.'}
-            </p>
-          )}
-        </div>
       </section>
 
       {/* Connected Peers Presence List + Quick Invite when alone on channel */}
@@ -2647,8 +2820,16 @@ export function RadioTransceiverPanel({
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
                 <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2 shrink-0">
-                  <Camera className="w-4 h-4 text-orange-600" />
-                  <span>{t.media.liveCamera}</span>
+                  {cameraModalIntent === 'video' ? (
+                    <Film className="w-4 h-4 text-orange-600" />
+                  ) : (
+                    <Camera className="w-4 h-4 text-orange-600" />
+                  )}
+                  <span>
+                    {cameraModalIntent === 'video'
+                      ? mobileCopy.instantVideoRecordOption
+                      : t.media.liveCamera}
+                  </span>
                 </h3>
                 {camResolutionInfo ? (
                   <span className="font-mono text-[11px] font-bold text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 px-2 py-0.5 rounded-md truncate">
@@ -2693,6 +2874,38 @@ export function RadioTransceiverPanel({
               </div>
             </div>
 
+            {activeTargetPeerName ? (
+              <div className="px-3 py-1.5 rounded-xl bg-orange-50 dark:bg-orange-950/40 border border-orange-200 dark:border-orange-900/50 text-xs font-bold text-orange-800 dark:text-orange-300 flex items-center justify-between gap-2">
+                <span>
+                  {mobileCopy.recipientLabel} {activeTargetPeerName}
+                </span>
+                <span className="text-[11px] opacity-80">{mobileCopy.privateToBadge}</span>
+              </div>
+            ) : null}
+
+            {cameraModalIntent === 'video' && !isRecordingVideo ? (
+              <div className="flex items-center justify-between gap-2 rounded-xl bg-slate-100 dark:bg-slate-800 px-3 py-2">
+                <span className="text-[11px] font-bold text-slate-700 dark:text-slate-200 truncate">
+                  {mobileCopy.instantVideoRecordOption}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeCameraModal();
+                    if (!isLinkReady) {
+                      setMediaSendError(t.radio.connectFirstHint);
+                      return;
+                    }
+                    quickVideoInputRef.current?.click();
+                  }}
+                  className="min-h-[34px] px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100 text-[11px] font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <Film className="w-3.5 h-3.5 text-orange-600" />
+                  <span>{mobileCopy.pickVideoGalleryOption}</span>
+                </button>
+              </div>
+            ) : null}
+
             {/* Wide / Standard / Macro lens strip */}
             <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-slate-800">
               {(
@@ -2717,6 +2930,41 @@ export function RadioTransceiverPanel({
                 </button>
               ))}
             </div>
+
+            {/* Direct 1-tap physical rear sensor buttons when device exposes multiple rear cameras */}
+            {cameraFacing === 'environment' && rearCameras.length > 1 && !isRecordingVideo ? (
+              <div className="flex flex-wrap items-center gap-1.5 px-2 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+                <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400 me-1">
+                  {mobileCopy.sensorSelectLabel}:
+                </span>
+                {rearCameras.map((cam, idx) => {
+                  const selected = cam.deviceId === activeDeviceId;
+                  return (
+                    <button
+                      key={cam.deviceId || idx}
+                      type="button"
+                      onClick={() => {
+                        onUpdateCameraSettings({ customRearDeviceId: cam.deviceId });
+                        void startCameraStream(
+                          'environment',
+                          cameraSettings.lensMode,
+                          activeResolutionPreset,
+                          cam.deviceId,
+                        );
+                      }}
+                      title={cam.label || `Sensor ${idx + 1}`}
+                      className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-mono font-bold transition-colors ${
+                        selected
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+                      }`}
+                    >
+                      S{idx + 1}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
 
             {/* 4-Mode LED / Flash Selector for Rear Cameras (Standard, Wide & Macro) */}
             {cameraFacing === 'environment' ? (
@@ -2763,22 +3011,27 @@ export function RadioTransceiverPanel({
             ) : null}
 
             {/* Real Resolution Switcher: 720p / 1080p / 4K */}
-            <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-slate-800">
-              {(['720p', '1080p', '4k'] as CameraResolutionPreset[]).map((resKey) => (
-                <button
-                  key={resKey}
-                  type="button"
-                  disabled={isRecordingVideo}
-                  onClick={() => handleSelectResolutionPreset(resKey)}
-                  className={`min-h-[34px] px-2 rounded-lg font-mono text-xs font-bold whitespace-nowrap transition-all ${
-                    activeResolutionPreset === resKey
-                      ? 'bg-slate-900 dark:bg-emerald-600 text-white shadow-sm'
-                      : 'text-slate-700 dark:text-slate-300'
-                  }`}
-                >
-                  {resKey === '4k' ? '4K UHD' : resKey === '1080p' ? '1080p FHD' : '720p HD'}
-                </button>
-              ))}
+            <div className="flex flex-col gap-1">
+              <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300 px-0.5">
+                {mobileCopy.videoQualityLabel}
+              </span>
+              <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-slate-800">
+                {(['720p', '1080p', '4k'] as CameraResolutionPreset[]).map((resKey) => (
+                  <button
+                    key={resKey}
+                    type="button"
+                    disabled={isRecordingVideo}
+                    onClick={() => handleSelectResolutionPreset(resKey)}
+                    className={`min-h-[34px] px-2 rounded-lg font-mono text-xs font-bold whitespace-nowrap transition-all ${
+                      activeResolutionPreset === resKey
+                        ? 'bg-slate-900 dark:bg-emerald-600 text-white shadow-sm'
+                        : 'text-slate-700 dark:text-slate-300'
+                    }`}
+                  >
+                    {resKey === '4k' ? '4K UHD' : resKey === '1080p' ? '1080p FHD' : '720p HD'}
+                  </button>
+                ))}
+              </div>
             </div>
 
             {(cameraSettings.lensMode === 'macro' || cameraStreamActive) ? (
@@ -2835,7 +3088,9 @@ export function RadioTransceiverPanel({
                       transformOrigin: 'center center',
                     }}
                     className={`w-full max-h-[300px] block transition-transform duration-150 ${
-                      cameraSettings.lensMode === 'wide' ? 'object-contain' : 'object-cover'
+                      cameraSettings.lensMode === 'wide' || cameraSettings.lensMode === 'macro'
+                        ? 'object-contain'
+                        : 'object-cover'
                     }`}
                   />
                   {focusReticle ? (
@@ -2897,22 +3152,28 @@ export function RadioTransceiverPanel({
                 <div className="p-3 bg-gradient-to-t from-black/85 via-black/45 to-transparent flex items-center justify-center gap-2.5">
                   {!isRecordingVideo ? (
                     <>
-                      <button
-                        type="button"
-                        disabled={flashTriggering}
-                        onClick={() => void handleCaptureQuickPhoto()}
-                        className="min-h-[46px] px-4 py-2 rounded-xl bg-orange-600 hover:bg-orange-500 disabled:opacity-60 text-white font-bold text-xs sm:text-sm flex items-center gap-2 shadow-lg whitespace-nowrap"
-                      >
-                        <Camera className="w-4 h-4" />
-                        <span>{t.media.captureSend}</span>
-                      </button>
+                      {cameraModalIntent === 'camera' ? (
+                        <button
+                          type="button"
+                          disabled={flashTriggering}
+                          onClick={() => void handleCaptureQuickPhoto()}
+                          className="min-h-[46px] px-4 py-2 rounded-xl bg-orange-600 hover:bg-orange-500 disabled:opacity-60 text-white font-bold text-xs sm:text-sm flex items-center gap-2 shadow-lg whitespace-nowrap"
+                        >
+                          <Camera className="w-4 h-4" />
+                          <span>{t.media.captureSend}</span>
+                        </button>
+                      ) : null}
                       <button
                         type="button"
                         disabled={flashTriggering}
                         onClick={() => void handleStartQuickVideoRecording()}
-                        className="min-h-[46px] px-4 py-2 rounded-xl bg-slate-900 border border-white/25 text-white font-bold text-xs sm:text-sm flex items-center gap-2 shadow-lg whitespace-nowrap"
+                        className={`min-h-[46px] px-4 py-2 rounded-xl font-bold text-xs sm:text-sm flex items-center gap-2 shadow-lg whitespace-nowrap ${
+                          cameraModalIntent === 'video'
+                            ? 'bg-red-600 hover:bg-red-500 text-white'
+                            : 'bg-slate-900 border border-white/25 text-white'
+                        }`}
                       >
-                        <Video className="w-4 h-4 text-red-400" />
+                        <Video className={`w-4 h-4 ${cameraModalIntent === 'video' ? 'text-white' : 'text-red-400'}`} />
                         <span>{mobileCopy.recordVideoBtn}</span>
                       </button>
                     </>

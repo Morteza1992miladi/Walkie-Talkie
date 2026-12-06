@@ -172,7 +172,7 @@ export async function resolveRearDeviceId(
   // 2. Check exact Android Camera2 hardware map via WaveLinkNative
   const nativeMap = getNativeCameraMap();
   if (nativeMap && rearCameras.length > 0) {
-    // If flash/torch is requested, check whether logical primary camera supports 0.6x-10x optical zoom WITH torch!
+    // Only force standard torch-capable sensor if user actively enabled Always-On Torch AND secondary lens lacks flash
     if (preferTorch && nativeMap.standardId && nativeMap.cameras) {
       const stdMeta = nativeMap.cameras.find((c) => c.id === nativeMap.standardId);
       const targetMetaId =
@@ -210,11 +210,19 @@ export async function resolveRearDeviceId(
         if (lensMode === 'wide') {
           const minZoomCam = profiles.find((p) => p.minZoom < 0.95);
           if (minZoomCam) return { targetDeviceId: minZoomCam.deviceId, rearCameras };
+          // Many Android phones put Ultra-Wide (8MP-12MP) on rear sensor #1/#2 without exposing minZoom < 1
+          const physicalWide = profiles.find((p, i) => i > 0 && p.maxWidth >= 2000);
+          if (physicalWide) return { targetDeviceId: physicalWide.deviceId, rearCameras };
           return { targetDeviceId: profiles[1].deviceId, rearCameras };
         }
         if (lensMode === 'macro') {
           const dedicatedMacro = profiles.find(
-            (p, i) => i > 0 && p.maxWidth <= 2560 && p.maxHeight <= 1920 && (!preferTorch || p.supportsTorch),
+            (p, i) =>
+              i > 0 &&
+              p.maxWidth >= 1000 &&
+              p.maxWidth <= 2592 &&
+              p.maxHeight <= 1944 &&
+              (!preferTorch || p.supportsTorch),
           );
           if (dedicatedMacro) return { targetDeviceId: dedicatedMacro.deviceId, rearCameras };
           const manualCam = profiles.find(
@@ -462,33 +470,11 @@ export async function applyLiveLensConstraints(
       ? minZoom < 0.99
         ? minZoom
         : 1.0
-      : options.lensMode === 'macro'
-        ? Math.max(3.5, options.zoomLevel)
-        : options.zoomLevel;
+      : options.zoomLevel;
 
   const clampedZoom = Math.max(minZoom, Math.min(maxZoom, requestedZoom));
 
-  // Step 1: Apply resolution (and full 4:3 readout in Wide when sensor doesn't expose <1x optical zoom)
-  try {
-    if (options.lensMode === 'wide' && minZoom >= 0.99) {
-      const wideW = Math.min(wRange?.max ?? 2560, desired.width);
-      const wideH = Math.min(hRange?.max ?? 1920, Math.round((wideW * 3) / 4));
-      await track.applyConstraints({
-        width: { ideal: wideW },
-        height: { ideal: wideH },
-        aspectRatio: { ideal: 4 / 3 },
-      });
-    } else {
-      await track.applyConstraints({
-        width: { ideal: targetW },
-        height: { ideal: targetH },
-      });
-    }
-  } catch {
-    // ignore if hardware locks stream dimensions
-  }
-
-  // Step 2: Apply hardware zoom using both advanced[] and top-level forms for Android WebView compatibility
+  // Step 1: Apply hardware zoom FIRST (critical on Android Camera2 logical cameras so 0.5x/0.6x engages ultra-wide sensor before sizing!)
   if (hasHardwareZoom) {
     try {
       await track.applyConstraints({
@@ -501,6 +487,26 @@ export async function applyLiveLensConstraints(
         // ignore if zoom step rejected
       }
     }
+  }
+
+  // Step 2: Apply resolution (full 4:3 sensor readout in Wide/Macro avoids 16:9 center cropping)
+  try {
+    if (options.lensMode === 'wide' || options.lensMode === 'macro') {
+      const fullW = Math.min(wRange?.max ?? desired.width, desired.width);
+      const fullH = Math.min(hRange?.max ?? Math.round((fullW * 3) / 4), Math.round((fullW * 3) / 4));
+      await track.applyConstraints({
+        width: { ideal: fullW },
+        height: { ideal: fullH },
+        aspectRatio: { ideal: 4 / 3 },
+      });
+    } else {
+      await track.applyConstraints({
+        width: { ideal: targetW },
+        height: { ideal: targetH },
+      });
+    }
+  } catch {
+    // ignore if hardware locks stream dimensions
   }
 
   // Step 3: Apply genuine close-focus for Macro (never send focusDistance=0 which means infinity on many Android HALs)
@@ -718,16 +724,23 @@ export async function acquireHardwareLensStream(options: {
     rearCameras = resolved.rearCameras;
   }
 
+  // Request native 4:3 sensor readout for Wide/Macro so Android HAL never crops to 16:9
+  const reqW = options.lensMode === 'wide' || options.lensMode === 'macro' ? Math.min(2560, desired.width) : desired.width;
+  const reqH =
+    options.lensMode === 'wide' || options.lensMode === 'macro'
+      ? Math.round((reqW * 3) / 4)
+      : desired.height;
+
   const baseConstraints: MediaTrackConstraints = targetDeviceId
     ? {
         deviceId: { exact: targetDeviceId },
-        width: { ideal: desired.width },
-        height: { ideal: desired.height },
+        width: { ideal: reqW },
+        height: { ideal: reqH },
       }
     : {
         facingMode: { ideal: options.facing },
-        width: { ideal: desired.width },
-        height: { ideal: desired.height },
+        width: { ideal: reqW },
+        height: { ideal: reqH },
       };
 
   let stream: MediaStream;
@@ -737,25 +750,51 @@ export async function acquireHardwareLensStream(options: {
       audio: Boolean(options.withAudio),
     });
   } catch {
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: { ideal: options.facing },
-          width: { ideal: Math.min(1920, desired.width) },
-          height: { ideal: Math.min(1080, desired.height) },
-        },
-        audio: Boolean(options.withAudio),
-      });
-    } catch {
-      // Fallback without audio if mic is already locked by VoIP stream during video capture
-      stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: { ideal: options.facing },
-          width: { ideal: Math.min(1280, desired.width) },
-          height: { ideal: Math.min(720, desired.height) },
-        },
-        audio: false,
-      });
+    // First fallback MUST KEEP targetDeviceId (with bare native resolution) so physical Wide/Macro sensor opens instead of dropping back to camera 0!
+    if (targetDeviceId) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { deviceId: { exact: targetDeviceId } },
+          audio: Boolean(options.withAudio),
+        });
+      } catch {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: { deviceId: { exact: targetDeviceId } },
+            audio: false,
+          });
+        } catch {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { ideal: options.facing },
+              width: { ideal: Math.min(1280, desired.width) },
+              height: { ideal: Math.min(720, desired.height) },
+            },
+            audio: false,
+          });
+        }
+      }
+    } else {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: options.facing },
+            width: { ideal: Math.min(1920, desired.width) },
+            height: { ideal: Math.min(1080, desired.height) },
+          },
+          audio: Boolean(options.withAudio),
+        });
+      } catch {
+        // Fallback without audio if mic is already locked by VoIP stream during video capture
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: options.facing },
+            width: { ideal: Math.min(1280, desired.width) },
+            height: { ideal: Math.min(720, desired.height) },
+          },
+          audio: false,
+        });
+      }
     }
   }
 
