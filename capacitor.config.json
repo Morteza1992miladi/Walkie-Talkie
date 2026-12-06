@@ -1,0 +1,8 @@
+{
+  "appId": "com.wavelink.intercom",
+  "appName": "WaveLink",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  }
+}

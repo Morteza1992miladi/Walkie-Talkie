@@ -1,0 +1,718 @@
+import 'dotenv/config';
+import express from 'express';
+import http from 'http';
+import crypto from 'crypto';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { WebSocketServer, WebSocket } from 'ws';
+import { createServer as createViteServer } from 'vite';
+
+interface UserRecord {
+  id: string;
+  username: string;
+  deviceName: string;
+  passwordHash: string;
+  passwordSalt: string;
+  savedChannels: string[];
+  createdAt: number;
+}
+
+interface ChannelRecord {
+  code: string;
+  passcodeHash: string;
+  passcodeSalt: string;
+  createdBy: string;
+  createdAt: number;
+}
+
+interface StoreData {
+  users: Record<string, UserRecord>;
+  channels: Record<string, ChannelRecord>;
+}
+
+interface SessionPayload {
+  sub: string;
+  username: string;
+  exp: number;
+}
+
+interface RoomTicketPayload {
+  peerId: string;
+  channelCode: string;
+  deviceName: string;
+  mode: 'internet' | 'hotspot';
+  userId?: string;
+  exp: number;
+}
+
+interface ConnectedPeer {
+  peerId: string;
+  channelCode: string;
+  deviceName: string;
+  mode: 'internet' | 'hotspot';
+  talking: boolean;
+  status: string;
+  joinedAt: number;
+  ws: WebSocket;
+  isAlive: boolean;
+}
+
+const PORT = Number(process.env.PORT) || 3000;
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+// Ephemeral fallback ensures tokens remain unpredictable if SESSION_SECRET is unset.
+const SIGNING_SECRET =
+  process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16
+    ? process.env.SESSION_SECRET.trim()
+    : crypto.randomBytes(32).toString('hex');
+
+const DATA_DIR = path.resolve(process.cwd(), '.data');
+const STORE_FILE = path.resolve(DATA_DIR, 'radio-store.json');
+
+function loadStore(): StoreData {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    if (fs.existsSync(STORE_FILE)) {
+      const raw = fs.readFileSync(STORE_FILE, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<StoreData>;
+      return {
+        users: parsed.users && typeof parsed.users === 'object' ? parsed.users : {},
+        channels: parsed.channels && typeof parsed.channels === 'object' ? parsed.channels : {},
+      };
+    }
+  } catch {
+    // Fallback to clean store if file is unreadable
+  }
+  return { users: {}, channels: {} };
+}
+
+const store: StoreData = loadStore();
+
+function saveStore(): void {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    const tmpFile = path.resolve(DATA_DIR, 'radio-store.tmp.json');
+    fs.writeFileSync(tmpFile, JSON.stringify(store, null, 2), 'utf8');
+    fs.renameSync(tmpFile, STORE_FILE);
+  } catch (err) {
+    console.error('Failed to persist store:', err);
+  }
+}
+
+function hashSecret(secret: string, existingSalt?: string): { hash: string; salt: string } {
+  const salt = existingSalt ?? crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(secret, salt, 64).toString('hex');
+  return { hash: derived, salt };
+}
+
+function verifySecret(secret: string, expectedHash: string, salt: string): boolean {
+  const { hash } = hashSecret(secret, salt);
+  const bufA = Buffer.from(hash, 'hex');
+  const bufB = Buffer.from(expectedHash, 'hex');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function signToken(payload: object): string {
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SIGNING_SECRET).update(encoded).digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+function verifyToken<T extends { exp: number }>(token: string): T | null {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  const expectedSig = crypto.createHmac('sha256', SIGNING_SECRET).update(encoded).digest('base64url');
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expBuf = Buffer.from(expectedSig, 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+  try {
+    const decoded = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as T;
+    if (!decoded || typeof decoded.exp !== 'number' || decoded.exp < Date.now()) {
+      return null;
+    }
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+// Sliding-window rate limiter to mitigate brute-force passcode guessing
+const rateLimitBuckets = new Map<string, number[]>();
+function isRateLimited(key: string, maxRequests = 12, windowMs = 60_000): boolean {
+  const now = Date.now();
+  const timestamps = (rateLimitBuckets.get(key) ?? []).filter((t) => now - t < windowMs);
+  if (timestamps.length >= maxRequests) {
+    rateLimitBuckets.set(key, timestamps);
+    return true;
+  }
+  timestamps.push(now);
+  rateLimitBuckets.set(key, timestamps);
+  return false;
+}
+
+function getClientIp(req: express.Request): string {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.length > 0) {
+    return forwarded.split(',')[0].trim();
+  }
+  return req.socket.remoteAddress ?? 'unknown';
+}
+
+function sanitizeChannelCode(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32);
+}
+
+function sanitizeDeviceName(raw: unknown, fallback = 'Unit-01'): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw.trim().replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 40);
+  return cleaned || fallback;
+}
+
+function getBearerToken(req: express.Request): string | null {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+  return authHeader.slice(7).trim();
+}
+
+const rooms = new Map<string, Map<string, ConnectedPeer>>();
+
+function getRoomPeersSummary(channelCode: string) {
+  const room = rooms.get(channelCode);
+  if (!room) return [];
+  return Array.from(room.values()).map((p) => ({
+    peerId: p.peerId,
+    deviceName: p.deviceName,
+    mode: p.mode,
+    talking: p.talking,
+    status: p.status,
+    joinedAt: p.joinedAt,
+  }));
+}
+
+function broadcastToRoom(channelCode: string, payload: unknown, excludePeerId?: string): void {
+  const room = rooms.get(channelCode);
+  if (!room) return;
+  const serialized = JSON.stringify(payload);
+  for (const peer of room.values()) {
+    if (excludePeerId && peer.peerId === excludePeerId) continue;
+    if (peer.ws.readyState === WebSocket.OPEN) {
+      peer.ws.send(serialized);
+    }
+  }
+}
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '4mb' }));
+
+  const ALLOWED_NATIVE_ORIGINS = new Set([
+    'https://localhost',
+    'http://localhost',
+    'capacitor://localhost',
+  ]);
+  app.use('/api', (req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin && ALLOWED_NATIVE_ORIGINS.has(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, OPTIONS');
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
+    next();
+  });
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, timestamp: Date.now() });
+  });
+
+  app.get('/api/network-info', (_req, res) => {
+    const interfaces = os.networkInterfaces();
+    const addresses: Array<{ name: string; address: string }> = [];
+    for (const [name, list] of Object.entries(interfaces)) {
+      if (!list) continue;
+      for (const info of list) {
+        if (info.family === 'IPv4' && !info.internal) {
+          addresses.push({ name, address: info.address });
+        }
+      }
+    }
+    res.json({ port: PORT, addresses });
+  });
+
+  app.post('/api/auth/register', (req, res) => {
+    const ip = getClientIp(req);
+    if (isRateLimited(`reg:${ip}`, 10, 60_000)) {
+      res.status(429).json({ error: 'RATE_LIMITED' });
+      return;
+    }
+    const rawUsername = typeof req.body?.username === 'string' ? req.body.username.trim().toLowerCase() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const deviceName = sanitizeDeviceName(req.body?.deviceName, rawUsername || 'Field-Unit');
+
+    if (!/^[a-z0-9_.-]{3,24}$/.test(rawUsername)) {
+      res.status(400).json({ error: 'INVALID_USERNAME' });
+      return;
+    }
+    if (password.length < 4 || password.length > 64) {
+      res.status(400).json({ error: 'INVALID_PASSWORD' });
+      return;
+    }
+    if (store.users[rawUsername]) {
+      res.status(409).json({ error: 'USERNAME_TAKEN' });
+      return;
+    }
+
+    const { hash, salt } = hashSecret(password);
+    const user: UserRecord = {
+      id: crypto.randomUUID(),
+      username: rawUsername,
+      deviceName,
+      passwordHash: hash,
+      passwordSalt: salt,
+      savedChannels: [],
+      createdAt: Date.now(),
+    };
+    store.users[rawUsername] = user;
+    saveStore();
+
+    const token = signToken({
+      sub: user.id,
+      username: user.username,
+      exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
+    } satisfies SessionPayload);
+
+    res.status(201).json({
+      token,
+      user: {
+        id: user.id,
+        username: user.username,
+        deviceName: user.deviceName,
+        savedChannels: user.savedChannels,
+      },
+    });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    const ip = getClientIp(req);
+    if (isRateLimited(`login:${ip}`, 10, 60_000)) {
+      res.status(429).json({ error: 'RATE_LIMITED' });
+      return;
+    }
+    const rawUsername = typeof req.body?.username === 'string' ? req.body.username.trim().toLowerCase() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const user = store.users[rawUsername];
+
+    if (!user || !verifySecret(password, user.passwordHash, user.passwordSalt)) {
+      res.status(401).json({ error: 'INVALID_CREDENTIALS' });
+      return;
+    }
+
+    const token = signToken({
+      sub: user.id,
+      username: user.username,
+      exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
+    } satisfies SessionPayload);
+
+    res.json({
+      token,
+      user: {
+        id: user.id,
+        username: user.username,
+        deviceName: user.deviceName,
+        savedChannels: user.savedChannels,
+      },
+    });
+  });
+
+  app.get('/api/auth/me', (req, res) => {
+    const token = getBearerToken(req);
+    if (!token) {
+      res.status(401).json({ error: 'UNAUTHORIZED' });
+      return;
+    }
+    const payload = verifyToken<SessionPayload>(token);
+    if (!payload) {
+      res.status(401).json({ error: 'UNAUTHORIZED' });
+      return;
+    }
+    const user = store.users[payload.username];
+    if (!user || user.id !== payload.sub) {
+      res.status(401).json({ error: 'UNAUTHORIZED' });
+      return;
+    }
+    res.json({
+      user: {
+        id: user.id,
+        username: user.username,
+        deviceName: user.deviceName,
+        savedChannels: user.savedChannels,
+      },
+    });
+  });
+
+  app.patch('/api/auth/device', (req, res) => {
+    const token = getBearerToken(req);
+    const payload = token ? verifyToken<SessionPayload>(token) : null;
+    if (!payload) {
+      res.status(401).json({ error: 'UNAUTHORIZED' });
+      return;
+    }
+    const user = store.users[payload.username];
+    if (!user || user.id !== payload.sub) {
+      res.status(401).json({ error: 'UNAUTHORIZED' });
+      return;
+    }
+    user.deviceName = sanitizeDeviceName(req.body?.deviceName, user.deviceName);
+    saveStore();
+    res.json({ deviceName: user.deviceName });
+  });
+
+  app.get('/api/channels/info/:channelCode', (req, res) => {
+    const code = sanitizeChannelCode(req.params.channelCode);
+    if (!code) {
+      res.status(400).json({ error: 'INVALID_CHANNEL' });
+      return;
+    }
+    const exists = Boolean(store.channels[code]);
+    const activePeers = rooms.get(code)?.size ?? 0;
+    res.json({ exists, activePeers });
+  });
+
+  app.post('/api/channels/join', (req, res) => {
+    const ip = getClientIp(req);
+    if (isRateLimited(`join:${ip}`, 15, 60_000)) {
+      res.status(429).json({ error: 'RATE_LIMITED' });
+      return;
+    }
+
+    const channelCode = sanitizeChannelCode(req.body?.channelCode);
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+    const mode = req.body?.mode === 'hotspot' ? 'hotspot' : 'internet';
+    const action = req.body?.action === 'create' || req.body?.action === 'join' ? req.body.action : 'auto';
+    const deviceName = sanitizeDeviceName(req.body?.deviceName, 'Field-Unit');
+
+    if (channelCode.length < 2) {
+      res.status(400).json({ error: 'INVALID_CHANNEL' });
+      return;
+    }
+    if (passcode.length < 4 || passcode.length > 64) {
+      res.status(400).json({ error: 'INVALID_PASSCODE' });
+      return;
+    }
+
+    const bearer = getBearerToken(req);
+    const session = bearer ? verifyToken<SessionPayload>(bearer) : null;
+    const authUser = session ? store.users[session.username] : undefined;
+
+    let created = false;
+    const existing = store.channels[channelCode];
+
+    if (!existing) {
+      if (action === 'join') {
+        res.status(404).json({ error: 'CHANNEL_NOT_FOUND' });
+        return;
+      }
+      const { hash, salt } = hashSecret(passcode);
+      store.channels[channelCode] = {
+        code: channelCode,
+        passcodeHash: hash,
+        passcodeSalt: salt,
+        createdBy: authUser?.username ?? deviceName,
+        createdAt: Date.now(),
+      };
+      created = true;
+      saveStore();
+    } else {
+      if (action === 'create') {
+        res.status(409).json({ error: 'CHANNEL_EXISTS' });
+        return;
+      }
+      if (!verifySecret(passcode, existing.passcodeHash, existing.passcodeSalt)) {
+        res.status(403).json({ error: 'WRONG_PASSCODE' });
+        return;
+      }
+    }
+
+    if (authUser && !authUser.savedChannels.includes(channelCode)) {
+      authUser.savedChannels = [channelCode, ...authUser.savedChannels].slice(0, 12);
+      saveStore();
+    }
+
+    const peerId = crypto.randomUUID();
+    const roomToken = signToken({
+      peerId,
+      channelCode,
+      deviceName,
+      mode,
+      userId: authUser?.id,
+      exp: Date.now() + 24 * 60 * 60 * 1000,
+    } satisfies RoomTicketPayload);
+
+    res.json({
+      created,
+      channelCode,
+      peerId,
+      roomToken,
+      activePeers: rooms.get(channelCode)?.size ?? 0,
+    });
+  });
+
+  const httpServer = http.createServer(app);
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 12 * 1024 * 1024 });
+
+  httpServer.on('upgrade', (request, socket, head) => {
+    const reqUrl = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
+    if (reqUrl.pathname !== '/ws') {
+      // Allow Vite HMR upgrade in dev if present, otherwise ignore
+      return;
+    }
+
+    const token = reqUrl.searchParams.get('token') ?? '';
+    const ticket = verifyToken<RoomTicketPayload>(token);
+    if (!ticket) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      wss.emit('connection', ws, ticket);
+    });
+  });
+
+  wss.on('connection', (ws: WebSocket, ticket: RoomTicketPayload) => {
+    const { peerId, channelCode, deviceName, mode } = ticket;
+
+    let room = rooms.get(channelCode);
+    if (!room) {
+      room = new Map<string, ConnectedPeer>();
+      rooms.set(channelCode, room);
+    }
+
+    const peer: ConnectedPeer = {
+      peerId,
+      channelCode,
+      deviceName,
+      mode,
+      talking: false,
+      status: 'standby',
+      joinedAt: Date.now(),
+      ws,
+      isAlive: true,
+    };
+
+    room.set(peerId, peer);
+
+    // Send initial authoritative room snapshot to joining peer
+    ws.send(
+      JSON.stringify({
+        type: 'room:init',
+        peerId,
+        channelCode,
+        peers: getRoomPeersSummary(channelCode),
+      }),
+    );
+
+    // Notify other peers in same channel
+    broadcastToRoom(
+      channelCode,
+      {
+        type: 'peer:joined',
+        peer: {
+          peerId: peer.peerId,
+          deviceName: peer.deviceName,
+          mode: peer.mode,
+          talking: peer.talking,
+          status: peer.status,
+          joinedAt: peer.joinedAt,
+        },
+      },
+      peerId,
+    );
+
+    ws.on('pong', () => {
+      peer.isAlive = true;
+    });
+
+    ws.on('message', (rawData) => {
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(rawData.toString('utf8')) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      const type = msg.type;
+      if (typeof type !== 'string') return;
+
+      if (type === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong', t: msg.t, serverTime: Date.now() }));
+        return;
+      }
+
+      if (type === 'rtc:offer' || type === 'rtc:answer' || type === 'rtc:ice') {
+        const targetPeerId = typeof msg.targetPeerId === 'string' ? msg.targetPeerId : '';
+        const targetPeer = rooms.get(channelCode)?.get(targetPeerId);
+        if (!targetPeer || targetPeer.ws.readyState !== WebSocket.OPEN) return;
+
+        targetPeer.ws.send(
+          JSON.stringify({
+            type,
+            fromPeerId: peerId,
+            payload: msg.payload,
+          }),
+        );
+        return;
+      }
+
+      if (type === 'ptt:state') {
+        peer.talking = Boolean(msg.talking);
+        broadcastToRoom(
+          channelCode,
+          {
+            type: 'ptt:state',
+            peerId,
+            talking: peer.talking,
+          },
+          peerId,
+        );
+        return;
+      }
+
+      if (type === 'audio:chunk') {
+        if (typeof msg.data !== 'string' || msg.data.length > 512 * 1024) return;
+        broadcastToRoom(
+          channelCode,
+          {
+            type: 'audio:chunk',
+            fromPeerId: peerId,
+            deviceName: peer.deviceName,
+            mimeType: typeof msg.mimeType === 'string' ? msg.mimeType : 'audio/webm',
+            data: msg.data,
+            seq: typeof msg.seq === 'number' ? msg.seq : 0,
+          },
+          peerId,
+        );
+        return;
+      }
+
+      if (type === 'msg:encrypted') {
+        if (typeof msg.ciphertext !== 'string' || typeof msg.iv !== 'string') return;
+        if (msg.ciphertext.length > 8 * 1024 * 1024) return;
+        broadcastToRoom(
+          channelCode,
+          {
+            type: 'msg:encrypted',
+            id: typeof msg.id === 'string' ? msg.id : crypto.randomUUID(),
+            fromPeerId: peerId,
+            deviceName: peer.deviceName,
+            kind: typeof msg.kind === 'string' ? msg.kind : 'text',
+            iv: msg.iv,
+            ciphertext: msg.ciphertext,
+            timestamp: Date.now(),
+          },
+          peerId,
+        );
+        return;
+      }
+
+      if (type === 'peer:update') {
+        if (typeof msg.deviceName === 'string') {
+          peer.deviceName = sanitizeDeviceName(msg.deviceName, peer.deviceName);
+        }
+        if (msg.mode === 'internet' || msg.mode === 'hotspot') {
+          peer.mode = msg.mode;
+        }
+        if (typeof msg.status === 'string') {
+          peer.status = msg.status.slice(0, 32);
+        }
+        broadcastToRoom(
+          channelCode,
+          {
+            type: 'peer:updated',
+            peer: {
+              peerId: peer.peerId,
+              deviceName: peer.deviceName,
+              mode: peer.mode,
+              talking: peer.talking,
+              status: peer.status,
+              joinedAt: peer.joinedAt,
+            },
+          },
+          peerId,
+        );
+      }
+    });
+
+    ws.on('close', () => {
+      const currentRoom = rooms.get(channelCode);
+      if (currentRoom) {
+        currentRoom.delete(peerId);
+        if (currentRoom.size === 0) {
+          rooms.delete(channelCode);
+        } else {
+          broadcastToRoom(channelCode, {
+            type: 'peer:left',
+            peerId,
+          });
+        }
+      }
+    });
+  });
+
+  const heartbeatInterval = setInterval(() => {
+    for (const room of rooms.values()) {
+      for (const peer of room.values()) {
+        if (!peer.isAlive) {
+          peer.ws.terminate();
+          continue;
+        }
+        peer.isAlive = false;
+        peer.ws.ping();
+      }
+    }
+  }, 20_000);
+
+  wss.on('close', () => {
+    clearInterval(heartbeatInterval);
+  });
+
+  if (!IS_PROD) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.resolve(distDir, 'index.html'));
+    });
+  }
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`WaveLink Intercom Server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Server failed to start:', err);
+  process.exit(1);
+});

@@ -1,0 +1,6 @@
+{
+  "name": "WaveLink Field Intercom",
+  "description": "High-speed encrypted wireless walkie-talkie and instant camera transceiver over Internet and Wi-Fi Hotspot for field technicians.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
