@@ -575,6 +575,7 @@ async function startServer() {
           JSON.stringify({
             type,
             fromPeerId: peerId,
+            deviceName: peer.deviceName,
             payload: msg.payload,
           }),
         );
@@ -589,6 +590,22 @@ async function startServer() {
             type: 'ptt:state',
             peerId,
             talking: peer.talking,
+          },
+          peerId,
+        );
+        return;
+      }
+
+      if (type === 'audio:pcm') {
+        if (typeof msg.data !== 'string' || msg.data.length > 256 * 1024) return;
+        broadcastToRoom(
+          channelCode,
+          {
+            type: 'audio:pcm',
+            fromPeerId: peerId,
+            deviceName: peer.deviceName,
+            rate: typeof msg.rate === 'number' ? msg.rate : 16000,
+            data: msg.data,
           },
           peerId,
         );

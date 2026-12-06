@@ -139,6 +139,7 @@ export function ConnectionSecurityPanel({
           if (code?.data) {
             setPasteInput(code.data);
             stopQrScanner();
+            void applyCodeValue(code.data);
             return;
           }
         }
@@ -202,24 +203,41 @@ export function ConnectionSecurityPanel({
     }
   };
 
-  const handleApplyOfflineCode = async () => {
+  const applyCodeValue = async (rawCode: string) => {
     setOfflineError(null);
+    const cleaned = rawCode.trim();
+    if (!cleaned.startsWith('WL1:') && !cleaned.startsWith('WL0:')) {
+      setOfflineError(
+        t.dir === 'rtl'
+          ? 'کد نامعتبر است. ابتدا روی یکی از گوشی‌ها «ساخت کد اتصال (میزبان)» را بزنید و کد یا QR همان بخش را اسکن یا وارد کنید.'
+          : 'Invalid pairing code. Tap "Host Offline Link" on one device first and scan/paste that WL1 code.',
+      );
+      return;
+    }
     try {
       if (offlineRole === 'host') {
-        await onCompleteOfflineHost(pasteInput);
+        await onCompleteOfflineHost(cleaned);
       } else {
-        await onJoinOfflineHost(pasteInput);
+        await onJoinOfflineHost(cleaned);
       }
       setPasteInput('');
     } catch {
-      setOfflineError(t.errors.GENERIC);
+      setOfflineError(
+        t.dir === 'rtl'
+          ? 'برقراری ارتباط مستقیم ناموفق بود. مطمئن شوید هر دو گوشی به یک هات‌اسپات متصل هستند و کد میزبان/مهمان را درست وارد کرده‌اید.'
+          : 'Direct hotspot pairing failed. Ensure both phones are on the same Wi-Fi hotspot and retry.',
+      );
     }
   };
 
-  const localLanUrl =
-    networkInfo && networkInfo.addresses.length > 0
-      ? `${window.location.protocol}//${networkInfo.addresses[0].address}:${networkInfo.port}`
-      : window.location.origin;
+  const handleApplyOfflineCode = async () => {
+    await applyCodeValue(pasteInput);
+  };
+
+  const hasLanAddress = Boolean(networkInfo && networkInfo.addresses.length > 0);
+  const localLanUrl = hasLanAddress
+    ? `${window.location.protocol}//${networkInfo!.addresses[0].address}:${networkInfo!.port}`
+    : '';
 
   return (
     <div className="flex flex-col gap-4">
@@ -327,7 +345,7 @@ export function ConnectionSecurityPanel({
           ) : null}
         </div>
 
-        {mode === 'hotspot' ? (
+        {mode === 'hotspot' && hasLanAddress ? (
           <div className="rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 p-3 flex flex-col sm:flex-row items-center gap-3">
             <QrCodeDisplay value={localLanUrl} size={110} />
             <div className="flex-1 min-w-0 flex flex-col gap-1.5">
@@ -385,7 +403,7 @@ export function ConnectionSecurityPanel({
         {offlineRole === 'host' && offlineOfferCode ? (
           <div className="flex flex-col items-center gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
             <p className="text-xs text-slate-600 dark:text-slate-300 self-start">{t.connection.step1Host}</p>
-            <QrCodeDisplay value={offlineOfferCode} size={170} />
+            <QrCodeDisplay value={offlineOfferCode} size={220} />
             <button
               type="button"
               onClick={() => void handleCopy('offer', offlineOfferCode)}
@@ -400,7 +418,7 @@ export function ConnectionSecurityPanel({
         {offlineRole === 'guest' && offlineAnswerCode ? (
           <div className="flex flex-col items-center gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
             <p className="text-xs text-slate-600 dark:text-slate-300 self-start">{t.connection.step2Answer}</p>
-            <QrCodeDisplay value={offlineAnswerCode} size={170} />
+            <QrCodeDisplay value={offlineAnswerCode} size={220} />
             <button
               type="button"
               onClick={() => void handleCopy('answer', offlineAnswerCode)}
@@ -453,7 +471,22 @@ export function ConnectionSecurityPanel({
               {t.connection.applyCodeBtn}
             </button>
           </div>
-        ) : null}
+        ) : (
+          <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 px-3.5 py-3 flex items-center justify-between gap-2 text-xs font-bold text-emerald-700 dark:text-emerald-300">
+            <span>
+              {t.dir === 'rtl'
+                ? 'اتصال مستقیم وای‌فای هات‌اسپات برقرار شد! به تب «بی‌سیم» بروید و صحبت کنید.'
+                : 'Direct Wi-Fi Hotspot P2P connected! Switch to the Radio tab to talk.'}
+            </span>
+            <button
+              type="button"
+              onClick={onCloseOfflineDirect}
+              className="min-h-[34px] px-2.5 rounded-lg bg-emerald-600 text-white text-xs shrink-0"
+            >
+              {t.connection.disconnectBtn}
+            </button>
+          </div>
+        )}
 
         {offlineError ? (
           <p className="text-xs text-red-600 dark:text-red-400">{offlineError}</p>

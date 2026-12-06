@@ -8,7 +8,9 @@ import {
   playSosAlertSound,
   preferHighQualityOpus,
 } from '../utils/audioEngine';
-import { resolveApiUrl, resolveWsUrl } from '../utils/serverUrl';
+import { getCustomServerUrl, resolveApiUrl, resolveWsUrl } from '../utils/serverUrl';
+import { decodeCompactSignal, encodeCompactSignal } from '../utils/compactSdp';
+import { deriveChannelTopic, ServerlessMqttSignaling } from '../utils/mqttSignaling';
 
 interface UseIntercomOptions {
   deviceName: string;
@@ -26,9 +28,18 @@ interface PendingChunkBuffer {
 const STUN_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
 ];
 
 const DATA_CHUNK_SIZE = 16000;
+
+function isNativeCapacitorOrigin(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (window.location.protocol === 'capacitor:') return true;
+  // Capacitor Android WebView serves bundled assets on https://localhost (no port)
+  if (window.location.hostname === 'localhost' && !window.location.port) return true;
+  return false;
+}
 
 export function useIntercom({
   deviceName,
@@ -57,6 +68,8 @@ export function useIntercom({
   const [offlineConnected, setOfflineConnected] = useState<boolean>(false);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const mqttRef = useRef<ServerlessMqttSignaling | null>(null);
+  const peerLastSeenRef = useRef<Map<string, number>>(new Map());
   const myPeerIdRef = useRef<string | null>(null);
   const channelRef = useRef<{ code: string; pass: string; mode: TransportMode }>({
     code: 'TOWER-01',
@@ -77,18 +90,47 @@ export function useIntercom({
   const offlinePcRef = useRef<RTCPeerConnection | null>(null);
   const offlineDcRef = useRef<RTCDataChannel | null>(null);
 
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const fallbackAudioSeqRef = useRef<number>(0);
+  const pcmProcessorRef = useRef<ScriptProcessorNode | null>(null);
+  const pcmSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const nextPcmPlayTimeRef = useRef<number>(0);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const spectrumRafRef = useRef<number | null>(null);
   const pingIntervalRef = useRef<number | null>(null);
 
+  const publishMqttEnvelope = useCallback(async (inner: Record<string, unknown>) => {
+    const mqtt = mqttRef.current;
+    const pid = myPeerIdRef.current;
+    if (!mqtt || !pid) return;
+    const { code, pass } = channelRef.current;
+    const enc = await encryptPayload(
+      code,
+      pass,
+      JSON.stringify({ ...inner, fromPeerId: pid, deviceName: deviceNameRef.current }),
+    );
+    mqtt.publish(JSON.stringify({ from: pid, iv: enc.iv, ciphertext: enc.ciphertext }));
+  }, []);
+
+  const sendSignal = useCallback(
+    (msg: Record<string, unknown>) => {
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify(msg));
+        return;
+      }
+      if (mqttRef.current) {
+        void publishMqttEnvelope(msg);
+      }
+    },
+    [publishMqttEnvelope],
+  );
+
   useEffect(() => {
     deviceNameRef.current = deviceName;
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'peer:update', deviceName, mode }));
+    } else if (mqttRef.current) {
+      void publishMqttEnvelope({ type: 'presence:ping', mode });
     }
-  }, [deviceName, mode]);
+  }, [deviceName, mode, publishMqttEnvelope]);
 
   useEffect(() => {
     audioSettingsRef.current = audioSettings;
@@ -166,7 +208,6 @@ export function useIntercom({
         // Spectrum optional
       }
 
-      // Attach track to any active RTCPeerConnections
       for (const pc of peerConnectionsRef.current.values()) {
         const senders = pc.getSenders();
         for (const track of stream.getAudioTracks()) {
@@ -193,7 +234,7 @@ export function useIntercom({
     audioEl.srcObject = stream;
     audioEl.volume = Math.min(1, Math.max(0.1, audioSettingsRef.current.speakerGain));
     void audioEl.play().catch(() => {
-      // Autoplay will resume after user gesture
+      // Resumes after gesture
     });
   }, []);
 
@@ -338,21 +379,21 @@ export function useIntercom({
       peerConnectionsRef.current.set(remotePeerId, pc);
 
       const stream = localStreamRef.current ?? (await ensureLocalMic());
-      if (stream) {
+      if (stream && stream.getAudioTracks().length > 0) {
         for (const track of stream.getAudioTracks()) {
           pc.addTrack(track, stream);
         }
+      } else {
+        pc.addTransceiver('audio', { direction: 'sendrecv' });
       }
 
       pc.onicecandidate = (e) => {
-        if (e.candidate && wsRef.current?.readyState === WebSocket.OPEN) {
-          wsRef.current.send(
-            JSON.stringify({
-              type: 'rtc:ice',
-              targetPeerId: remotePeerId,
-              payload: e.candidate,
-            }),
-          );
+        if (e.candidate) {
+          sendSignal({
+            type: 'rtc:ice',
+            targetPeerId: remotePeerId,
+            payload: e.candidate,
+          });
         }
       };
 
@@ -390,13 +431,11 @@ export function useIntercom({
         const offer = await pc.createOffer();
         offer.sdp = preferHighQualityOpus(offer.sdp ?? '');
         await pc.setLocalDescription(offer);
-        wsRef.current?.send(
-          JSON.stringify({
-            type: 'rtc:offer',
-            targetPeerId: remotePeerId,
-            payload: pc.localDescription,
-          }),
-        );
+        sendSignal({
+          type: 'rtc:offer',
+          targetPeerId: remotePeerId,
+          payload: pc.localDescription,
+        });
       } else {
         pc.ondatachannel = (e) => {
           dataChannelsRef.current.set(remotePeerId, e.channel);
@@ -406,8 +445,44 @@ export function useIntercom({
 
       return pc;
     },
-    [attachRemoteStream, ensureLocalMic, wireDataChannel],
+    [attachRemoteStream, ensureLocalMic, sendSignal, wireDataChannel],
   );
+
+  const playPcmAudioChunk = useCallback((base64Data: string, sampleRate: number) => {
+    try {
+      const ctx = getAudioContext();
+      if (ctx.state === 'suspended') {
+        void ctx.resume();
+      }
+      const binary = atob(base64Data);
+      const len = Math.floor(binary.length / 2);
+      if (len === 0) return;
+
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      const int16 = new Int16Array(bytes.buffer);
+      const buffer = ctx.createBuffer(1, len, sampleRate || 16000);
+      const channel = buffer.getChannelData(0);
+      for (let i = 0; i < len; i++) {
+        channel[i] = int16[i] / 32768;
+      }
+
+      const source = ctx.createBufferSource();
+      const gain = ctx.createGain();
+      gain.gain.value = Math.min(1.5, Math.max(0.1, audioSettingsRef.current.speakerGain));
+      source.buffer = buffer;
+      source.connect(gain);
+      gain.connect(ctx.destination);
+
+      const startAt = Math.max(ctx.currentTime + 0.02, nextPcmPlayTimeRef.current);
+      source.start(startAt);
+      nextPcmPlayTimeRef.current = startAt + buffer.duration;
+    } catch {
+      // Ignore playback error before gesture
+    }
+  }, []);
 
   const playWsAudioChunk = useCallback(async (base64Data: string, mimeType: string) => {
     try {
@@ -427,18 +502,44 @@ export function useIntercom({
     }
   }, []);
 
+  const cleanupPeer = useCallback((leftId: string) => {
+    peerConnectionsRef.current.get(leftId)?.close();
+    peerConnectionsRef.current.delete(leftId);
+    dataChannelsRef.current.delete(leftId);
+    pendingIceRef.current.delete(leftId);
+    peerLastSeenRef.current.delete(leftId);
+    const audio = remoteAudiosRef.current.get(leftId);
+    if (audio) {
+      audio.pause();
+      audio.srcObject = null;
+      remoteAudiosRef.current.delete(leftId);
+    }
+    setPeers((prev) => prev.filter((p) => p.peerId !== leftId));
+  }, []);
+
   const disconnect = useCallback(() => {
+    if (mqttRef.current && myPeerIdRef.current) {
+      void publishMqttEnvelope({ type: 'presence:bye' });
+    }
     if (pingIntervalRef.current) {
       clearInterval(pingIntervalRef.current);
       pingIntervalRef.current = null;
     }
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      mediaRecorderRef.current.stop();
-      mediaRecorderRef.current = null;
+    if (pcmProcessorRef.current) {
+      pcmProcessorRef.current.disconnect();
+      pcmProcessorRef.current.onaudioprocess = null;
+      pcmProcessorRef.current = null;
+    }
+    if (pcmSourceRef.current) {
+      pcmSourceRef.current.disconnect();
+      pcmSourceRef.current = null;
     }
     stopSpectrumLoop();
     wsRef.current?.close();
     wsRef.current = null;
+    mqttRef.current?.close();
+    mqttRef.current = null;
+    peerLastSeenRef.current.clear();
 
     for (const pc of peerConnectionsRef.current.values()) {
       pc.close();
@@ -466,7 +567,245 @@ export function useIntercom({
     setPeers([]);
     setRttMs(null);
     setConnectionState('disconnected');
-  }, [stopSpectrumLoop]);
+  }, [publishMqttEnvelope, stopSpectrumLoop]);
+
+  const handleSignalingMessage = useCallback(
+    async (msg: Record<string, unknown>, transport: 'ws-relay' | 'webrtc') => {
+      const type = msg.type;
+      const pid = myPeerIdRef.current;
+
+      if (type === 'rtc:offer') {
+        if (msg.targetPeerId && msg.targetPeerId !== pid) return;
+        const fromPeerId = String(msg.fromPeerId);
+        const payload = msg.payload as RTCSessionDescriptionInit;
+        const pc = await createPeerConnection(fromPeerId, String(msg.deviceName ?? 'Unit'), false);
+        await pc.setRemoteDescription(new RTCSessionDescription(payload));
+        const queued = pendingIceRef.current.get(fromPeerId) ?? [];
+        for (const c of queued) {
+          await pc.addIceCandidate(new RTCIceCandidate(c));
+        }
+        pendingIceRef.current.delete(fromPeerId);
+
+        const answer = await pc.createAnswer();
+        answer.sdp = preferHighQualityOpus(answer.sdp ?? '');
+        await pc.setLocalDescription(answer);
+        sendSignal({
+          type: 'rtc:answer',
+          targetPeerId: fromPeerId,
+          payload: pc.localDescription,
+        });
+        return;
+      }
+
+      if (type === 'rtc:answer') {
+        if (msg.targetPeerId && msg.targetPeerId !== pid) return;
+        const fromPeerId = String(msg.fromPeerId);
+        const payload = msg.payload as RTCSessionDescriptionInit;
+        const pc = peerConnectionsRef.current.get(fromPeerId);
+        if (!pc) return;
+        await pc.setRemoteDescription(new RTCSessionDescription(payload));
+        const queued = pendingIceRef.current.get(fromPeerId) ?? [];
+        for (const c of queued) {
+          await pc.addIceCandidate(new RTCIceCandidate(c));
+        }
+        pendingIceRef.current.delete(fromPeerId);
+        return;
+      }
+
+      if (type === 'rtc:ice') {
+        if (msg.targetPeerId && msg.targetPeerId !== pid) return;
+        const fromPeerId = String(msg.fromPeerId);
+        const candidate = msg.payload as RTCIceCandidateInit;
+        const pc = peerConnectionsRef.current.get(fromPeerId);
+        if (pc && pc.remoteDescription) {
+          await pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
+        } else {
+          const list = pendingIceRef.current.get(fromPeerId) ?? [];
+          list.push(candidate);
+          pendingIceRef.current.set(fromPeerId, list);
+        }
+        return;
+      }
+
+      if (type === 'ptt:state') {
+        const senderId = String(msg.peerId ?? msg.fromPeerId);
+        const talking = Boolean(msg.talking);
+        setPeers((prev) => {
+          const found = prev.find((p) => p.peerId === senderId);
+          setReceivingFrom(talking ? found?.deviceName ?? String(msg.deviceName ?? 'Unit') : null);
+          return prev.map((p) => (p.peerId === senderId ? { ...p, talking } : p));
+        });
+        return;
+      }
+
+      if (type === 'audio:pcm') {
+        const fromPeerId = String(msg.fromPeerId);
+        const pc = peerConnectionsRef.current.get(fromPeerId);
+        if (!pc || pc.connectionState !== 'connected') {
+          playPcmAudioChunk(String(msg.data), Number(msg.rate ?? 16000));
+        }
+        return;
+      }
+
+      if (type === 'audio:chunk') {
+        const fromPeerId = String(msg.fromPeerId);
+        const pc = peerConnectionsRef.current.get(fromPeerId);
+        if (!pc || pc.connectionState !== 'connected') {
+          void playWsAudioChunk(String(msg.data), String(msg.mimeType ?? 'audio/webm'));
+        }
+        return;
+      }
+
+      if (type === 'msg:encrypted') {
+        void handleIncomingEncryptedPayload(
+          msg as unknown as {
+            id: string;
+            fromPeerId: string;
+            deviceName: string;
+            kind: ChannelMessage['kind'];
+            iv: string;
+            ciphertext: string;
+            timestamp: number;
+          },
+          transport,
+        );
+      }
+    },
+    [createPeerConnection, handleIncomingEncryptedPayload, playPcmAudioChunk, playWsAudioChunk, sendSignal],
+  );
+
+  const connectServerlessWss = useCallback(
+    async (cleanedCode: string, targetPasscode: string, targetMode: TransportMode): Promise<boolean> => {
+      try {
+        await ensureLocalMic();
+        const pid = crypto.randomUUID ? crypto.randomUUID() : `wl-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        myPeerIdRef.current = pid;
+        setMyPeerId(pid);
+
+        const topic = await deriveChannelTopic(cleanedCode, targetPasscode);
+
+        return await new Promise<boolean>((resolve) => {
+          let settled = false;
+          const client = new ServerlessMqttSignaling({
+            topic,
+            clientId: `wl-${pid.slice(0, 12)}-${Math.random().toString(36).slice(2, 6)}`,
+            onConnected: () => {
+              if (!settled) {
+                settled = true;
+                resolve(true);
+              }
+              setConnectionState('connected');
+              void publishMqttEnvelope({ type: 'presence:hello', mode: targetMode });
+              void publishMqttEnvelope({ type: 'rtt:self', t: performance.now() });
+
+              pingIntervalRef.current = window.setInterval(() => {
+                void publishMqttEnvelope({ type: 'presence:ping', mode: targetMode });
+                void publishMqttEnvelope({ type: 'rtt:self', t: performance.now() });
+                const now = Date.now();
+                for (const [remoteId, lastSeen] of peerLastSeenRef.current.entries()) {
+                  if (now - lastSeen > 16_000) {
+                    cleanupPeer(remoteId);
+                  }
+                }
+              }, 5000);
+            },
+            onMessage: async (rawEnvelope) => {
+              let env: { from?: string; iv?: string; ciphertext?: string };
+              try {
+                env = JSON.parse(rawEnvelope) as { from?: string; iv?: string; ciphertext?: string };
+              } catch {
+                return;
+              }
+              if (!env.iv || !env.ciphertext) return;
+
+              const decrypted = await decryptPayload(cleanedCode, targetPasscode, env.iv, env.ciphertext);
+              if (!decrypted) return;
+
+              let inner: Record<string, unknown>;
+              try {
+                inner = JSON.parse(decrypted) as Record<string, unknown>;
+              } catch {
+                return;
+              }
+
+              if (env.from === pid) {
+                if (inner.type === 'rtt:self') {
+                  const sent = Number(inner.t);
+                  if (!Number.isNaN(sent)) {
+                    setRttMs(Math.max(1, Math.round(performance.now() - sent)));
+                  }
+                }
+                return;
+              }
+
+              const remoteId = String(inner.fromPeerId ?? env.from ?? '');
+              if (!remoteId) return;
+              const remoteName = String(inner.deviceName ?? 'Unit');
+              const remoteMode = inner.mode === 'hotspot' ? 'hotspot' : 'internet';
+              peerLastSeenRef.current.set(remoteId, Date.now());
+
+              if (inner.type === 'presence:hello' || inner.type === 'presence:ping') {
+                let isNew = false;
+                setPeers((prev) => {
+                  const existing = prev.find((p) => p.peerId === remoteId);
+                  if (existing) {
+                    return prev.map((p) =>
+                      p.peerId === remoteId ? { ...p, deviceName: remoteName, mode: remoteMode } : p,
+                    );
+                  }
+                  isNew = true;
+                  return [
+                    ...prev,
+                    {
+                      peerId: remoteId,
+                      deviceName: remoteName,
+                      mode: remoteMode,
+                      talking: false,
+                      status: 'standby',
+                      joinedAt: Date.now(),
+                      iceType: 'connecting',
+                    },
+                  ];
+                });
+
+                if (inner.type === 'presence:hello') {
+                  void publishMqttEnvelope({ type: 'presence:ping', mode: targetMode });
+                }
+                if (isNew || !peerConnectionsRef.current.has(remoteId)) {
+                  const initiator = pid < remoteId;
+                  void createPeerConnection(remoteId, remoteName, initiator);
+                }
+                return;
+              }
+
+              if (inner.type === 'presence:bye') {
+                cleanupPeer(remoteId);
+                return;
+              }
+
+              await handleSignalingMessage(inner, 'ws-relay');
+            },
+            onError: () => {
+              if (!settled) {
+                settled = true;
+                setConnectError('GENERIC');
+                setConnectionState('disconnected');
+                resolve(false);
+              }
+            },
+          });
+
+          mqttRef.current = client;
+          client.connect();
+        });
+      } catch {
+        setConnectError('GENERIC');
+        setConnectionState('disconnected');
+        return false;
+      }
+    },
+    [cleanupPeer, createPeerConnection, ensureLocalMic, handleSignalingMessage, publishMqttEnvelope],
+  );
 
   const connect = useCallback(
     async (targetChannelCode: string, targetPasscode: string, targetMode: TransportMode) => {
@@ -475,10 +814,26 @@ export function useIntercom({
       setConnectionState('connecting');
 
       const cleanedCode = targetChannelCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+      if (cleanedCode.length < 2) {
+        setConnectionState('disconnected');
+        setConnectError('INVALID_CHANNEL');
+        return false;
+      }
+      if (targetPasscode.length < 4 || targetPasscode.length > 64) {
+        setConnectionState('disconnected');
+        setConnectError('INVALID_PASSCODE');
+        return false;
+      }
+
       channelRef.current = { code: cleanedCode, pass: targetPasscode, mode: targetMode };
       setChannelCode(cleanedCode);
       setPasscode(targetPasscode);
       setMode(targetMode);
+
+      const hasCustomServer = Boolean(getCustomServerUrl());
+      if (isNativeCapacitorOrigin() && !hasCustomServer) {
+        return connectServerlessWss(cleanedCode, targetPasscode, targetMode);
+      }
 
       try {
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -503,12 +858,15 @@ export function useIntercom({
         };
 
         if (!res.ok || !data.roomToken) {
+          // If backend returned 404 (static host), fall back to serverless encrypted WSS
+          if (res.status === 404 && !hasCustomServer) {
+            return connectServerlessWss(cleanedCode, targetPasscode, targetMode);
+          }
           setConnectionState('disconnected');
           setConnectError(data.error ?? 'GENERIC');
           return false;
         }
 
-        // Pre-warm microphone permission cleanly
         await ensureLocalMic();
 
         const ws = new WebSocket(resolveWsUrl(`/ws?token=${encodeURIComponent(data.roomToken)}`));
@@ -574,108 +932,11 @@ export function useIntercom({
           }
 
           if (type === 'peer:left') {
-            const leftId = String(msg.peerId);
-            peerConnectionsRef.current.get(leftId)?.close();
-            peerConnectionsRef.current.delete(leftId);
-            dataChannelsRef.current.delete(leftId);
-            pendingIceRef.current.delete(leftId);
-            const audio = remoteAudiosRef.current.get(leftId);
-            if (audio) {
-              audio.pause();
-              audio.srcObject = null;
-              remoteAudiosRef.current.delete(leftId);
-            }
-            setPeers((prev) => prev.filter((p) => p.peerId !== leftId));
+            cleanupPeer(String(msg.peerId));
             return;
           }
 
-          if (type === 'ptt:state') {
-            const pid = String(msg.peerId);
-            const talking = Boolean(msg.talking);
-            setPeers((prev) => {
-              const found = prev.find((p) => p.peerId === pid);
-              setReceivingFrom(talking ? found?.deviceName ?? 'Unit' : null);
-              return prev.map((p) => (p.peerId === pid ? { ...p, talking } : p));
-            });
-            return;
-          }
-
-          if (type === 'rtc:offer') {
-            const fromPeerId = String(msg.fromPeerId);
-            const payload = msg.payload as RTCSessionDescriptionInit;
-            const pc = await createPeerConnection(fromPeerId, 'Unit', false);
-            await pc.setRemoteDescription(new RTCSessionDescription(payload));
-            const queued = pendingIceRef.current.get(fromPeerId) ?? [];
-            for (const c of queued) {
-              await pc.addIceCandidate(new RTCIceCandidate(c));
-            }
-            pendingIceRef.current.delete(fromPeerId);
-
-            const answer = await pc.createAnswer();
-            answer.sdp = preferHighQualityOpus(answer.sdp ?? '');
-            await pc.setLocalDescription(answer);
-            ws.send(
-              JSON.stringify({
-                type: 'rtc:answer',
-                targetPeerId: fromPeerId,
-                payload: pc.localDescription,
-              }),
-            );
-            return;
-          }
-
-          if (type === 'rtc:answer') {
-            const fromPeerId = String(msg.fromPeerId);
-            const payload = msg.payload as RTCSessionDescriptionInit;
-            const pc = peerConnectionsRef.current.get(fromPeerId);
-            if (!pc) return;
-            await pc.setRemoteDescription(new RTCSessionDescription(payload));
-            const queued = pendingIceRef.current.get(fromPeerId) ?? [];
-            for (const c of queued) {
-              await pc.addIceCandidate(new RTCIceCandidate(c));
-            }
-            pendingIceRef.current.delete(fromPeerId);
-            return;
-          }
-
-          if (type === 'rtc:ice') {
-            const fromPeerId = String(msg.fromPeerId);
-            const candidate = msg.payload as RTCIceCandidateInit;
-            const pc = peerConnectionsRef.current.get(fromPeerId);
-            if (pc && pc.remoteDescription) {
-              await pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
-            } else {
-              const list = pendingIceRef.current.get(fromPeerId) ?? [];
-              list.push(candidate);
-              pendingIceRef.current.set(fromPeerId, list);
-            }
-            return;
-          }
-
-          if (type === 'audio:chunk') {
-            const fromPeerId = String(msg.fromPeerId);
-            const pc = peerConnectionsRef.current.get(fromPeerId);
-            // Only play WS fallback chunk if WebRTC P2P is not actively connected
-            if (!pc || pc.connectionState !== 'connected') {
-              void playWsAudioChunk(String(msg.data), String(msg.mimeType ?? 'audio/webm'));
-            }
-            return;
-          }
-
-          if (type === 'msg:encrypted') {
-            void handleIncomingEncryptedPayload(
-              msg as unknown as {
-                id: string;
-                fromPeerId: string;
-                deviceName: string;
-                kind: ChannelMessage['kind'];
-                iv: string;
-                ciphertext: string;
-                timestamp: number;
-              },
-              'ws-relay',
-            );
-          }
+          await handleSignalingMessage(msg, 'ws-relay');
         };
 
         ws.onclose = () => {
@@ -689,12 +950,24 @@ export function useIntercom({
 
         return true;
       } catch {
+        // If custom server is not set and fetch fails, automatically use encrypted serverless WSS
+        if (!hasCustomServer) {
+          return connectServerlessWss(cleanedCode, targetPasscode, targetMode);
+        }
         setConnectError('GENERIC');
         setConnectionState('disconnected');
         return false;
       }
     },
-    [authToken, createPeerConnection, disconnect, ensureLocalMic, handleIncomingEncryptedPayload, playWsAudioChunk],
+    [
+      authToken,
+      cleanupPeer,
+      connectServerlessWss,
+      createPeerConnection,
+      disconnect,
+      ensureLocalMic,
+      handleSignalingMessage,
+    ],
   );
 
   const startTalking = useCallback(async () => {
@@ -710,48 +983,67 @@ export function useIntercom({
     }
     startSpectrumLoop();
 
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'ptt:state', talking: true }));
-    }
+    sendSignal({ type: 'ptt:state', talking: true, peerId: myPeerIdRef.current });
     if (offlineDcRef.current?.readyState === 'open') {
       offlineDcRef.current.send(
         JSON.stringify({ type: 'ptt:state', talking: true, deviceName: deviceNameRef.current }),
       );
     }
 
-    // Start WebSocket fallback recorder if any peer lacks active WebRTC P2P
-    const anyWithoutP2P = Array.from(peerConnectionsRef.current.values()).some(
-      (pc) => pc.connectionState !== 'connected',
-    );
-    if (anyWithoutP2P && wsRef.current?.readyState === WebSocket.OPEN && typeof MediaRecorder !== 'undefined') {
+    const anyWithoutP2P =
+      peers.length > 0 &&
+      Array.from(peerConnectionsRef.current.values()).some((pc) => pc.connectionState !== 'connected');
+    const hasSignaling = wsRef.current?.readyState === WebSocket.OPEN || Boolean(mqttRef.current);
+
+    if (anyWithoutP2P && hasSignaling) {
       try {
-        const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-          ? 'audio/webm;codecs=opus'
-          : 'audio/webm';
-        const recorder = new MediaRecorder(stream, { mimeType });
-        mediaRecorderRef.current = recorder;
-        recorder.ondataavailable = async (ev) => {
-          if (ev.data.size > 0 && wsRef.current?.readyState === WebSocket.OPEN && isTalkingRef.current) {
-            const buf = await ev.data.arrayBuffer();
-            const bytes = new Uint8Array(buf);
-            let bin = '';
-            for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-            wsRef.current.send(
-              JSON.stringify({
-                type: 'audio:chunk',
-                mimeType,
-                seq: fallbackAudioSeqRef.current++,
-                data: btoa(bin),
-              }),
-            );
+        const ctx = getAudioContext();
+        if (ctx.state === 'suspended') {
+          await ctx.resume();
+        }
+        const source = ctx.createMediaStreamSource(stream);
+        const processor = ctx.createScriptProcessor(4096, 1, 1);
+        const targetRate = 16000;
+        const ratio = Math.max(1, ctx.sampleRate / targetRate);
+
+        processor.onaudioprocess = (ev) => {
+          if (!isTalkingRef.current) return;
+          const stillMissingP2P = Array.from(peerConnectionsRef.current.values()).some(
+            (pc) => pc.connectionState !== 'connected',
+          );
+          if (!stillMissingP2P) return;
+
+          const input = ev.inputBuffer.getChannelData(0);
+          const outLen = Math.floor(input.length / ratio);
+          if (outLen <= 0) return;
+
+          const int16 = new Int16Array(outLen);
+          for (let i = 0; i < outLen; i++) {
+            const sample = Math.max(-1, Math.min(1, input[Math.floor(i * ratio)] ?? 0));
+            int16[i] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
           }
+          const bytes = new Uint8Array(int16.buffer);
+          let bin = '';
+          for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+          sendSignal({
+            type: 'audio:pcm',
+            rate: targetRate,
+            data: btoa(bin),
+          });
         };
-        recorder.start(260);
+
+        const silentGain = ctx.createGain();
+        silentGain.gain.value = 0;
+        source.connect(processor);
+        processor.connect(silentGain);
+        silentGain.connect(ctx.destination);
+        pcmSourceRef.current = source;
+        pcmProcessorRef.current = processor;
       } catch {
-        // Fallback recorder optional
+        // Fallback PCM stream optional
       }
     }
-  }, [ensureLocalMic, startSpectrumLoop]);
+  }, [ensureLocalMic, peers.length, sendSignal, startSpectrumLoop]);
 
   const stopTalking = useCallback(() => {
     if (!isTalkingRef.current) return;
@@ -771,20 +1063,23 @@ export function useIntercom({
       stopSpectrumLoop();
     }
 
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      mediaRecorderRef.current.stop();
-      mediaRecorderRef.current = null;
+    if (pcmProcessorRef.current) {
+      pcmProcessorRef.current.disconnect();
+      pcmProcessorRef.current.onaudioprocess = null;
+      pcmProcessorRef.current = null;
+    }
+    if (pcmSourceRef.current) {
+      pcmSourceRef.current.disconnect();
+      pcmSourceRef.current = null;
     }
 
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'ptt:state', talking: false }));
-    }
+    sendSignal({ type: 'ptt:state', talking: false, peerId: myPeerIdRef.current });
     if (offlineDcRef.current?.readyState === 'open') {
       offlineDcRef.current.send(
         JSON.stringify({ type: 'ptt:state', talking: false, deviceName: deviceNameRef.current }),
       );
     }
-  }, [stopSpectrumLoop]);
+  }, [sendSignal, stopSpectrumLoop]);
 
   const sendMessage = useCallback(
     async (payload: {
@@ -836,13 +1131,11 @@ export function useIntercom({
         }
       };
 
-      // Prefer offline direct QR DataChannel if active
       if (offlineDcRef.current?.readyState === 'open') {
         sendOverDc(offlineDcRef.current);
         sentOverWebRtc = true;
       }
 
-      // Send via open WebRTC DataChannels for ultra-low latency P2P
       let missingDcPeers = false;
       for (const peer of peers) {
         const dc = dataChannelsRef.current.get(peer.peerId);
@@ -854,17 +1147,15 @@ export function useIntercom({
         }
       }
 
-      // Also relay via WebSocket if any peer does not have an open DataChannel
-      if ((missingDcPeers || peers.length === 0) && wsRef.current?.readyState === WebSocket.OPEN) {
-        wsRef.current.send(
-          JSON.stringify({
-            type: 'msg:encrypted',
-            id,
-            kind: payload.kind,
-            iv: encrypted.iv,
-            ciphertext: encrypted.ciphertext,
-          }),
-        );
+      if (missingDcPeers || peers.length === 0) {
+        sendSignal({
+          type: 'msg:encrypted',
+          id,
+          kind: payload.kind,
+          iv: encrypted.iv,
+          ciphertext: encrypted.ciphertext,
+          timestamp,
+        });
       }
 
       const localMsg: ChannelMessage = {
@@ -885,7 +1176,7 @@ export function useIntercom({
       setMessages((prev) => [...prev, localMsg]);
       return localMsg;
     },
-    [offlineConnected, peers],
+    [offlineConnected, peers, sendSignal],
   );
 
   // Zero-Internet Offline Hotspot Direct QR / Short Code P2P Pairing
@@ -925,11 +1216,19 @@ export function useIntercom({
     offlinePcRef.current = pc;
 
     const stream = await ensureLocalMic();
-    if (stream) {
+    if (stream && stream.getAudioTracks().length > 0) {
       for (const track of stream.getAudioTracks()) pc.addTrack(track, stream);
+    } else {
+      pc.addTransceiver('audio', { direction: 'sendrecv' });
     }
     pc.ontrack = (e) => {
       if (e.streams[0]) attachRemoteStream('offline-peer', e.streams[0]);
+    };
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'connected') setOfflineConnected(true);
+      if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        setOfflineConnected(false);
+      }
     };
 
     const dc = pc.createDataChannel('wavelink-data', { ordered: true });
@@ -943,17 +1242,11 @@ export function useIntercom({
     await pc.setLocalDescription(offer);
     await waitForIceGathering(pc);
 
-    const encoded = btoa(
-      unescape(
-        encodeURIComponent(
-          JSON.stringify({
-            t: 'offer',
-            n: deviceNameRef.current,
-            sdp: pc.localDescription,
-          }),
-        ),
-      ),
-    );
+    const encoded = await encodeCompactSignal({
+      t: 'offer',
+      n: deviceNameRef.current,
+      sdp: pc.localDescription ?? offer,
+    });
     setOfflineOfferCode(encoded);
     return encoded;
   }, [attachRemoteStream, closeOfflineDirect, ensureLocalMic, passcode, wireDataChannel]);
@@ -965,22 +1258,26 @@ export function useIntercom({
       setMode('hotspot');
       channelRef.current = { code: 'HOTSPOT-QR', pass: passcode || 'HOTSPOT', mode: 'hotspot' };
 
-      const parsed = JSON.parse(decodeURIComponent(escape(atob(offerCode.trim())))) as {
-        t: string;
-        n: string;
-        sdp: RTCSessionDescriptionInit;
-      };
+      const parsed = await decodeCompactSignal(offerCode);
       if (parsed.t !== 'offer' || !parsed.sdp) throw new Error('INVALID_OFFER');
 
       const pc = new RTCPeerConnection({ iceServers: [] });
       offlinePcRef.current = pc;
 
       const stream = await ensureLocalMic();
-      if (stream) {
+      if (stream && stream.getAudioTracks().length > 0) {
         for (const track of stream.getAudioTracks()) pc.addTrack(track, stream);
+      } else {
+        pc.addTransceiver('audio', { direction: 'sendrecv' });
       }
       pc.ontrack = (e) => {
         if (e.streams[0]) attachRemoteStream('offline-host', e.streams[0]);
+      };
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'connected') setOfflineConnected(true);
+        if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+          setOfflineConnected(false);
+        }
       };
       pc.ondatachannel = (e) => {
         offlineDcRef.current = e.channel;
@@ -995,17 +1292,11 @@ export function useIntercom({
       await pc.setLocalDescription(answer);
       await waitForIceGathering(pc);
 
-      const encoded = btoa(
-        unescape(
-          encodeURIComponent(
-            JSON.stringify({
-              t: 'answer',
-              n: deviceNameRef.current,
-              sdp: pc.localDescription,
-            }),
-          ),
-        ),
-      );
+      const encoded = await encodeCompactSignal({
+        t: 'answer',
+        n: deviceNameRef.current,
+        sdp: pc.localDescription ?? answer,
+      });
       setOfflineAnswerCode(encoded);
       return encoded;
     },
@@ -1015,11 +1306,7 @@ export function useIntercom({
   const completeOfflineHost = useCallback(async (answerCode: string) => {
     const pc = offlinePcRef.current;
     if (!pc) throw new Error('NO_HOST_PC');
-    const parsed = JSON.parse(decodeURIComponent(escape(atob(answerCode.trim())))) as {
-      t: string;
-      n: string;
-      sdp: RTCSessionDescriptionInit;
-    };
+    const parsed = await decodeCompactSignal(answerCode);
     if (parsed.t !== 'answer' || !parsed.sdp) throw new Error('INVALID_ANSWER');
     await pc.setRemoteDescription(new RTCSessionDescription(parsed.sdp));
   }, []);
