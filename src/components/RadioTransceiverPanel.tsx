@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   BellRing,
   Camera,
+  CheckCircle2,
   Clock,
   Eye,
   EyeOff,
@@ -20,6 +21,7 @@ import {
   Radio,
   RefreshCw,
   Send,
+  Settings,
   ShieldCheck,
   Square,
   User,
@@ -28,6 +30,7 @@ import {
   VideoOff,
   Volume2,
   Wifi,
+  WifiOff,
   Wind,
   X,
   ZoomIn,
@@ -39,6 +42,7 @@ import type {
   CameraResolutionPreset,
   CameraSettings,
   ChannelMessage,
+  FlashMode,
   LensMode,
   PeerInfo,
   RadarPeer,
@@ -57,8 +61,11 @@ import {
 import {
   acquireHardwareLensStream,
   applyLiveLensConstraints,
+  estimateVideoBrightness,
   getDesiredResolution,
+  setTrackTorch,
 } from '../utils/cameraLens';
+import { resolveApiUrl } from '../utils/serverUrl';
 
 interface RadioTransceiverPanelProps {
   t: TranslationDict;
@@ -86,6 +93,8 @@ interface RadioTransceiverPanelProps {
   onUpdateCameraSettings: (patch: Partial<CameraSettings>) => void;
   offlineConnected: boolean;
   isVideoCallActive: boolean;
+  callFacingMode: 'environment' | 'user';
+  onSetCallFacingMode: (facing: 'environment' | 'user') => void;
   localVideoStream: MediaStream | null;
   remoteVideoStreams: Record<string, MediaStream>;
   remoteVideoFrames: Record<string, string>;
@@ -179,6 +188,8 @@ export function RadioTransceiverPanel({
   onUpdateCameraSettings,
   offlineConnected,
   isVideoCallActive,
+  callFacingMode,
+  onSetCallFacingMode,
   localVideoStream,
   remoteVideoStreams,
   remoteVideoFrames,
@@ -218,7 +229,14 @@ export function RadioTransceiverPanel({
   const [showPass, setShowPass] = useState(false);
   const [sosPending, setSosPending] = useState(false);
   const [radarExpanded, setRadarExpanded] = useState(mode === 'hotspot');
+  const [hotspotSubTab, setHotspotSubTab] = useState<'direct' | 'lan-group'>('direct');
+  const [internetStatus, setInternetStatus] = useState<'checking' | 'online' | 'offline'>(() =>
+    typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'checking',
+  );
+  const [lanIpHint, setLanIpHint] = useState<string | null>(null);
+  const [lanPeerCount, setLanPeerCount] = useState<number>(0);
   const [quickMediaBusy, setQuickMediaBusy] = useState(false);
+  const [mediaSendError, setMediaSendError] = useState<string | null>(null);
   const [ringSentId, setRingSentId] = useState<string | null>(null);
   const [customStatuses, setCustomStatuses] = useState<string[]>(() => {
     try {
@@ -247,7 +265,6 @@ export function RadioTransceiverPanel({
   const [isRecordingVideo, setIsRecordingVideo] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
   const [quickCaption, setQuickCaption] = useState('');
-  const [hardwareZoomSupported, setHardwareZoomSupported] = useState(false);
   const [camResolutionInfo, setCamResolutionInfo] = useState<{ width: number; height: number } | null>(null);
   const [camActiveLabel, setCamActiveLabel] = useState('');
   const [camZoomRange, setCamZoomRange] = useState<{ min: number; max: number; applied: number }>({
@@ -257,6 +274,7 @@ export function RadioTransceiverPanel({
   });
   const [rearCameras, setRearCameras] = useState<MediaDeviceInfo[]>([]);
   const [activeDeviceId, setActiveDeviceId] = useState('');
+  const [flashTriggering, setFlashTriggering] = useState(false);
 
   const quickPhotoInputRef = useRef<HTMLInputElement | null>(null);
   const quickVideoInputRef = useRef<HTMLInputElement | null>(null);
@@ -274,12 +292,71 @@ export function RadioTransceiverPanel({
     if (passcode) setInputPass(passcode);
   }, [passcode]);
 
-  // Automatically expand Radar / Wi-Fi pairing panel when switching to Hotspot mode
+  const checkInternetConnectivity = useCallback(async () => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setInternetStatus('offline');
+      return;
+    }
+    setInternetStatus('checking');
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 3500);
+    try {
+      const resp = await fetch(resolveApiUrl('/api/health'), {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      setInternetStatus(resp.ok ? 'online' : 'offline');
+    } catch {
+      setInternetStatus(typeof navigator !== 'undefined' && navigator.onLine ? 'online' : 'offline');
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }, []);
+
+  const refreshLanNetworkStatus = useCallback(() => {
+    try {
+      const nativeBridge = (window as unknown as {
+        WaveLinkNative?: { getLanStatusJson?: () => string };
+      }).WaveLinkNative;
+      if (nativeBridge?.getLanStatusJson) {
+        const parsed = JSON.parse(nativeBridge.getLanStatusJson()) as {
+          knownPeers?: number;
+          tcpPeers?: number;
+          targets?: string[];
+        };
+        const count = Math.max(Number(parsed.knownPeers || 0), Number(parsed.tcpPeers || 0));
+        setLanPeerCount(count);
+        if (Array.isArray(parsed.targets) && parsed.targets.length > 0) {
+          setLanIpHint(parsed.targets[0]);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    void checkInternetConnectivity();
+    const onOnline = () => void checkInternetConnectivity();
+    const onOffline = () => setInternetStatus('offline');
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, [checkInternetConnectivity]);
+
+  // Distinct mode switching: Internet mode focuses on Cloud Room; Hotspot mode opens Wi-Fi / Radar Deck
   useEffect(() => {
     if (mode === 'hotspot') {
       setRadarExpanded(true);
+      refreshLanNetworkStatus();
+    } else {
+      setRadarExpanded(false);
+      void checkInternetConnectivity();
     }
-  }, [mode]);
+  }, [checkInternetConnectivity, mode, refreshLanNetworkStatus]);
 
   const effectiveZoom = useMemo(() => {
     if (cameraSettings.lensMode === 'macro') {
@@ -290,6 +367,9 @@ export function RadioTransceiverPanel({
     }
     return cameraSettings.zoomLevel;
   }, [camZoomRange.min, cameraSettings.lensMode, cameraSettings.zoomLevel]);
+
+  const activeFlashMode: FlashMode =
+    cameraSettings.flashMode ?? (cameraSettings.torchEnabled ? 'always-on' : 'off');
 
   const activeResolutionPreset: CameraResolutionPreset =
     cameraSettings.resolutionPreset ?? (cameraSettings.highResVideo ? '1080p' : 'auto');
@@ -323,6 +403,8 @@ export function RadioTransceiverPanel({
     setIsRecordingVideo(false);
     setRecordSeconds(0);
     if (camStreamRef.current) {
+      const vt = camStreamRef.current.getVideoTracks()[0];
+      void setTrackTorch(vt, false);
       for (const track of camStreamRef.current.getTracks()) {
         track.stop();
       }
@@ -331,7 +413,6 @@ export function RadioTransceiverPanel({
     if (camVideoRef.current) {
       camVideoRef.current.srcObject = null;
     }
-    setHardwareZoomSupported(false);
     setCamResolutionInfo(null);
     setCamActiveLabel('');
     setCameraStreamActive(false);
@@ -373,7 +454,8 @@ export function RadioTransceiverPanel({
           facing,
           lensMode: activeLens,
           zoomLevel: cameraSettings.zoomLevel,
-          torchEnabled: cameraSettings.torchEnabled,
+          torchEnabled: facing === 'environment' && activeFlashMode === 'always-on',
+          preferTorch: facing === 'environment' && activeFlashMode !== 'off',
           resolutionPreset: activeRes,
           customRearDeviceId: customId,
           purpose: 'capture',
@@ -381,7 +463,6 @@ export function RadioTransceiverPanel({
         });
         camStreamRef.current = res.stream;
         setCameraStreamActive(true);
-        setHardwareZoomSupported(res.hardwareZoomSupported);
         setCamResolutionInfo({ width: res.actualWidth, height: res.actualHeight });
         setCamActiveLabel(res.activeLabel);
         setActiveDeviceId(res.activeDeviceId);
@@ -404,10 +485,10 @@ export function RadioTransceiverPanel({
       }
     },
     [
+      activeFlashMode,
       activeResolutionPreset,
       cameraSettings.customRearDeviceId,
       cameraSettings.lensMode,
-      cameraSettings.torchEnabled,
       cameraSettings.zoomLevel,
       revokeVideoPreview,
       stopCameraTracks,
@@ -415,33 +496,61 @@ export function RadioTransceiverPanel({
     ],
   );
 
+  // Live lens, zoom, and 4-mode LED flash constraints inside Camera & Video Modal (including Auto low-light detection)
   useEffect(() => {
     if (!cameraModalOpen || !cameraStreamActive || !camStreamRef.current) return;
     const track = camStreamRef.current.getVideoTracks()[0];
-    if (track) {
-      void applyLiveLensConstraints(track, {
-        lensMode: cameraSettings.lensMode,
-        zoomLevel: effectiveZoom,
-        torchEnabled: cameraSettings.torchEnabled,
-        resolutionPreset: activeResolutionPreset,
-        purpose: 'capture',
-      }).then((info) => {
-        setHardwareZoomSupported(info.hardwareZoomSupported);
-        setCamResolutionInfo({ width: info.actualWidth, height: info.actualHeight });
-        setCamZoomRange({
-          min: info.minZoom,
-          max: Math.max(info.maxZoom, 5),
-          applied: info.appliedZoom,
-        });
+    if (!track) return;
+
+    const isRear = cameraFacing === 'environment';
+    const wantTorchNow =
+      isRear &&
+      (activeFlashMode === 'always-on' || (activeFlashMode === 'on-capture' && isRecordingVideo));
+
+    void applyLiveLensConstraints(track, {
+      lensMode: cameraSettings.lensMode,
+      zoomLevel: effectiveZoom,
+      torchEnabled: wantTorchNow,
+      resolutionPreset: activeResolutionPreset,
+      purpose: 'capture',
+    }).then((info) => {
+      setCamResolutionInfo({ width: info.actualWidth, height: info.actualHeight });
+      setCamZoomRange({
+        min: info.minZoom,
+        max: Math.max(info.maxZoom, 5),
+        applied: info.appliedZoom,
       });
+    });
+
+    if (isRear && activeFlashMode === 'auto') {
+      let autoTorchOn = false;
+      const timer = window.setInterval(() => {
+        const luma = estimateVideoBrightness(camVideoRef.current);
+        const curTrack = camStreamRef.current?.getVideoTracks()[0];
+        if (!autoTorchOn && luma < 78) {
+          autoTorchOn = true;
+          void setTrackTorch(curTrack, true);
+        } else if (autoTorchOn && luma > 116) {
+          autoTorchOn = false;
+          void setTrackTorch(curTrack, false);
+        }
+      }, 1100);
+      return () => {
+        clearInterval(timer);
+        if (!isRecordingVideo) {
+          void setTrackTorch(camStreamRef.current?.getVideoTracks()[0], false);
+        }
+      };
     }
   }, [
+    activeFlashMode,
     activeResolutionPreset,
+    cameraFacing,
     cameraModalOpen,
     cameraStreamActive,
     cameraSettings.lensMode,
-    cameraSettings.torchEnabled,
     effectiveZoom,
+    isRecordingVideo,
   ]);
 
   useEffect(() => {
@@ -449,29 +558,42 @@ export function RadioTransceiverPanel({
       stopRecordingTimer();
       revokeVideoPreview();
       if (camStreamRef.current) {
+        const vt = camStreamRef.current.getVideoTracks()[0];
+        void setTrackTorch(vt, false);
         for (const track of camStreamRef.current.getTracks()) track.stop();
       }
     };
   }, [revokeVideoPreview]);
 
+  const handleSelectFlashMode = (nextMode: FlashMode) => {
+    onUpdateCameraSettings({
+      flashMode: nextMode,
+      torchEnabled: nextMode === 'always-on',
+    });
+  };
+
+  const handleSelectLensMode = (nextLens: LensMode) => {
+    const nextZoom = nextLens === 'macro' ? Math.max(2.2, cameraSettings.zoomLevel) : 1.0;
+    onUpdateCameraSettings({ lensMode: nextLens, zoomLevel: nextZoom, customRearDeviceId: undefined });
+    // Always switch to Rear Main Cameras whenever Wide or Macro is selected (they live on the rear array)
+    if (nextLens !== 'standard' && callFacingMode !== 'environment') {
+      onSetCallFacingMode('environment');
+    }
+    if (cameraModalOpen && cameraStreamActive && !isRecordingVideo) {
+      const targetFacing: 'environment' | 'user' = nextLens !== 'standard' ? 'environment' : cameraFacing;
+      if (targetFacing !== cameraFacing) setCameraFacing(targetFacing);
+      void startCameraStream(targetFacing, nextLens, undefined, '');
+    }
+  };
+
   const handleToggleWideLens = () => {
     const nextLens: LensMode = cameraSettings.lensMode === 'wide' ? 'standard' : 'wide';
-    onUpdateCameraSettings({ lensMode: nextLens, zoomLevel: 1.0, customRearDeviceId: undefined });
-    if (cameraModalOpen && cameraStreamActive && !isRecordingVideo) {
-      void startCameraStream(cameraFacing, nextLens, undefined, '');
-    }
+    handleSelectLensMode(nextLens);
   };
 
   const handleToggleMacroLens = () => {
     const nextLens: LensMode = cameraSettings.lensMode === 'macro' ? 'standard' : 'macro';
-    onUpdateCameraSettings({
-      lensMode: nextLens,
-      zoomLevel: nextLens === 'macro' ? Math.max(2.2, cameraSettings.zoomLevel) : 1.0,
-      customRearDeviceId: undefined,
-    });
-    if (cameraModalOpen && cameraStreamActive && !isRecordingVideo) {
-      void startCameraStream(cameraFacing, nextLens, undefined, '');
-    }
+    handleSelectLensMode(nextLens);
   };
 
   const handleSelectResolutionPreset = (preset: CameraResolutionPreset) => {
@@ -502,9 +624,28 @@ export function RadioTransceiverPanel({
   };
 
   const handleCaptureQuickPhoto = async () => {
-    if (!camVideoRef.current) return;
+    if (!camVideoRef.current || flashTriggering) return;
+    setFlashTriggering(true);
+    const track = camStreamRef.current?.getVideoTracks()[0];
+    let firedPulseTorch = false;
     try {
-      const digitalCropZoom = hardwareZoomSupported ? 1 : effectiveZoom;
+      if (cameraFacing === 'environment') {
+        if (activeFlashMode === 'on-capture') {
+          firedPulseTorch = await setTrackTorch(track, true);
+        } else if (activeFlashMode === 'auto') {
+          const luma = estimateVideoBrightness(camVideoRef.current);
+          if (luma < 84) {
+            firedPulseTorch = await setTrackTorch(track, true);
+          }
+        }
+        if (firedPulseTorch) {
+          await new Promise((r) => setTimeout(r, 320));
+        }
+      }
+
+      const appliedHwZoom = Math.max(1, camZoomRange.applied || 1);
+      const digitalCropZoom =
+        cameraSettings.lensMode === 'wide' ? 1 : Math.max(1, effectiveZoom / appliedHwZoom);
       const desired = getDesiredResolution(activeResolutionPreset, 'capture');
       const dataUrl = await compressVideoFrameToDataUrl(
         camVideoRef.current,
@@ -512,22 +653,34 @@ export function RadioTransceiverPanel({
         0.92,
         digitalCropZoom,
       );
+      if (firedPulseTorch) {
+        await setTrackTorch(track, false);
+      }
       setCapturedPhoto(dataUrl);
       revokeVideoPreview();
       stopCameraTracks();
     } catch {
+      if (firedPulseTorch) {
+        await setTrackTorch(track, false);
+      }
       setCameraError(t.media.cameraDenied);
+    } finally {
+      setFlashTriggering(false);
     }
   };
 
   const handleStartQuickVideoRecording = async () => {
     setCameraError(null);
     try {
+      const torchAtStart =
+        cameraFacing === 'environment' &&
+        (activeFlashMode === 'always-on' || activeFlashMode === 'on-capture');
       const res = await acquireHardwareLensStream({
         facing: cameraFacing,
         lensMode: cameraSettings.lensMode,
         zoomLevel: cameraSettings.zoomLevel,
-        torchEnabled: cameraSettings.torchEnabled,
+        torchEnabled: torchAtStart,
+        preferTorch: cameraFacing === 'environment' && activeFlashMode !== 'off',
         resolutionPreset: activeResolutionPreset,
         customRearDeviceId: cameraSettings.customRearDeviceId,
         purpose: 'capture',
@@ -538,11 +691,15 @@ export function RadioTransceiverPanel({
       }
       camStreamRef.current = res.stream;
       setCameraStreamActive(true);
-      setHardwareZoomSupported(res.hardwareZoomSupported);
       setCamResolutionInfo({ width: res.actualWidth, height: res.actualHeight });
       setCamActiveLabel(res.activeLabel);
       setActiveDeviceId(res.activeDeviceId);
       setRearCameras(res.rearCameras);
+      setCamZoomRange({
+        min: res.minZoom,
+        max: Math.max(res.maxZoom, 5),
+        applied: res.appliedZoom,
+      });
       if (camVideoRef.current) {
         camVideoRef.current.srcObject = res.stream;
         void camVideoRef.current.play().catch(() => {});
@@ -553,7 +710,9 @@ export function RadioTransceiverPanel({
         ? 'video/webm;codecs=vp8,opus'
         : MediaRecorder.isTypeSupported('video/webm')
           ? 'video/webm'
-          : '';
+          : MediaRecorder.isTypeSupported('video/mp4')
+            ? 'video/mp4'
+            : '';
       const bps =
         activeResolutionPreset === '4k'
           ? 6_000_000
@@ -571,13 +730,15 @@ export function RadioTransceiverPanel({
       recorder.onstop = () => {
         stopRecordingTimer();
         setIsRecordingVideo(false);
-        const blob = new Blob(chunks, { type: recorder.mimeType || 'video/webm' });
+        const outMime = recorder.mimeType || 'video/webm';
+        const ext = outMime.includes('mp4') ? 'mp4' : 'webm';
+        const blob = new Blob(chunks, { type: outMime });
         revokeVideoPreview();
         const url = URL.createObjectURL(blob);
         capturedVideoUrlRef.current = url;
         setCapturedVideoUrl(url);
         setCapturedVideoBlob(blob);
-        setCapturedVideoName(`wavelink-${Date.now()}.webm`);
+        setCapturedVideoName(`wavelink-${Date.now()}.${ext}`);
         setCapturedPhoto(null);
         stopCameraTracks();
       };
@@ -608,8 +769,14 @@ export function RadioTransceiverPanel({
   };
 
   const handleSendCapturedFromModal = async () => {
-    if ((!capturedPhoto && !capturedVideoBlob) || !isLinkReady) return;
+    if (!capturedPhoto && !capturedVideoBlob) return;
+    if (!isLinkReady) {
+      setCameraError(t.radio.connectFirstHint);
+      return;
+    }
     setQuickMediaBusy(true);
+    setCameraError(null);
+    setMediaSendError(null);
     try {
       const cap = quickCaption.trim() || undefined;
       if (capturedPhoto) {
@@ -618,6 +785,8 @@ export function RadioTransceiverPanel({
         await onSendQuickLargeMedia(capturedVideoBlob, capturedVideoName, 'video', cap);
       }
       closeCameraModal();
+    } catch {
+      setCameraError(mobileCopy.videoTooLarge);
     } finally {
       setQuickMediaBusy(false);
     }
@@ -629,7 +798,16 @@ export function RadioTransceiverPanel({
   const showVideoStage = isVideoCallActive || remoteEntries.length > 0 || remoteFrameEntries.length > 0;
   const totalParticipants = Math.max(peers.length + (offlineConnected ? 1 : 0), sessionMaxPeers);
   const isGroupCall = totalParticipants >= 2;
-  const cssModalPreviewScale = hardwareZoomSupported ? 1 : effectiveZoom;
+  const appliedModalHwZoom = Math.max(1, camZoomRange.applied || 1);
+  const cssModalPreviewScale =
+    cameraSettings.lensMode === 'wide' ? 1 : Math.max(1, effectiveZoom / appliedModalHwZoom);
+  const appliedCallHwZoom = Math.max(1, callCameraInfo?.zoom || 1);
+  const cssCallPreviewScale =
+    cameraSettings.lensMode === 'wide'
+      ? 1
+      : cameraSettings.lensMode === 'macro'
+        ? Math.max(1, Math.max(2.2, cameraSettings.zoomLevel) / appliedCallHwZoom)
+        : 1;
 
   const handleSubmitConnect = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -647,10 +825,18 @@ export function RadioTransceiverPanel({
   const handleQuickPhotoPick = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (!isLinkReady) {
+      setMediaSendError(t.radio.connectFirstHint);
+      e.target.value = '';
+      return;
+    }
+    setMediaSendError(null);
     setQuickMediaBusy(true);
     try {
       const dataUrl = await compressFileToDataUrl(file, 1920, 0.9);
       await onSendQuickPhoto(dataUrl);
+    } catch {
+      setMediaSendError(mobileCopy.videoTooLarge);
     } finally {
       setQuickMediaBusy(false);
       e.target.value = '';
@@ -660,9 +846,17 @@ export function RadioTransceiverPanel({
   const handleQuickVideoPick = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (!isLinkReady) {
+      setMediaSendError(t.radio.connectFirstHint);
+      e.target.value = '';
+      return;
+    }
+    setMediaSendError(null);
     setQuickMediaBusy(true);
     try {
       await onSendQuickLargeMedia(file, file.name || `video-${Date.now()}.mp4`, 'video');
+    } catch {
+      setMediaSendError(mobileCopy.videoTooLarge);
     } finally {
       setQuickMediaBusy(false);
       e.target.value = '';
@@ -772,96 +966,325 @@ export function RadioTransceiverPanel({
         </button>
       </div>
 
-      {/* Compact Channel + Passcode Bar OR Active Link Summary */}
+      {/* Distinct Connection Panels: Internet Mode vs Wi-Fi / Hotspot Mode */}
       {!isLinkReady ? (
-        <form
-          onSubmit={handleSubmitConnect}
-          className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-3 flex flex-col gap-2"
-        >
-          <div className="grid grid-cols-2 gap-2">
-            <label className="flex flex-col gap-0.5">
-              <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-400 truncate">
-                {t.connection.channelCode}
-              </span>
-              <input
-                type="text"
-                value={inputChannel}
-                onChange={(e) => setInputChannel(e.target.value.toUpperCase())}
-                placeholder={t.connection.channelPlaceholder}
-                required
-                className="min-h-[38px] px-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
-              />
-            </label>
-            <label className="flex flex-col gap-0.5">
-              <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-400 truncate">
-                {t.connection.passcode}
-              </span>
-              <div className="relative flex items-center">
-                <input
-                  type={showPass ? 'text' : 'password'}
-                  value={inputPass}
-                  onChange={(e) => setInputPass(e.target.value)}
-                  placeholder={t.connection.passcodePlaceholder}
-                  required
-                  minLength={4}
-                  className="w-full min-h-[38px] px-2.5 pe-9 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
-                />
+        mode === 'internet' ? (
+          <div className="flex flex-col gap-2.5">
+            <form
+              onSubmit={handleSubmitConnect}
+              className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-3.5 flex flex-col gap-2.5"
+            >
+              {/* Internet Requirement Header + Live Reachability */}
+              <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Globe className="w-4 h-4 text-orange-600 shrink-0" />
+                  <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                    {mobileCopy.internetMenuTitle}
+                  </span>
+                </div>
                 <button
                   type="button"
-                  onClick={() => setShowPass((v) => !v)}
-                  className="absolute end-0.5 min-h-[34px] min-w-[34px] flex items-center justify-center text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
-                  aria-label="Toggle passcode visibility"
+                  onClick={() => void checkInternetConnectivity()}
+                  className="min-h-[32px] px-2.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-[11px] font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1 whitespace-nowrap shrink-0"
                 >
-                  {showPass ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  <RefreshCw className={`w-3 h-3 ${internetStatus === 'checking' ? 'animate-spin' : ''}`} />
+                  <span>{mobileCopy.internetCheckBtn}</span>
                 </button>
               </div>
-            </label>
-          </div>
 
-          {errorMessage ? (
-            <div className="text-[11px] font-medium text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/40 rounded-xl px-2.5 py-1.5 border border-red-200 dark:border-red-900/50">
-              {errorMessage}
+              {internetStatus === 'offline' ? (
+                <div className="rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 p-2.5 flex flex-col gap-2">
+                  <div className="flex items-start gap-2 text-xs font-bold text-red-700 dark:text-red-300">
+                    <WifiOff className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{mobileCopy.internetOfflineStatus}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelectMode('hotspot');
+                      onRescanRadar();
+                    }}
+                    className="self-start min-h-[36px] px-3 py-1 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-[11px] font-bold flex items-center gap-1.5"
+                  >
+                    <Wifi className="w-3.5 h-3.5 text-emerald-400 dark:text-emerald-600" />
+                    <span>{mobileCopy.internetSwitchHotspotBtn}</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>{mobileCopy.internetOnlineStatus}</span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-2">
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-400 truncate">
+                    {mobileCopy.internetChannelLabel}
+                  </span>
+                  <input
+                    type="text"
+                    value={inputChannel}
+                    onChange={(e) => setInputChannel(e.target.value.toUpperCase())}
+                    placeholder={t.connection.channelPlaceholder}
+                    required
+                    className="min-h-[40px] px-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-400 truncate">
+                    {mobileCopy.internetPassLabel}
+                  </span>
+                  <div className="relative flex items-center">
+                    <input
+                      type={showPass ? 'text' : 'password'}
+                      value={inputPass}
+                      onChange={(e) => setInputPass(e.target.value)}
+                      placeholder={t.connection.passcodePlaceholder}
+                      required
+                      minLength={4}
+                      className="w-full min-h-[40px] px-2.5 pe-9 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPass((v) => !v)}
+                      className="absolute end-0.5 min-h-[34px] min-w-[34px] flex items-center justify-center text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                      aria-label="Toggle passcode visibility"
+                    >
+                      {showPass ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+                </label>
+              </div>
+
+              {errorMessage ? (
+                <div className="text-[11px] font-medium text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/40 rounded-xl px-2.5 py-1.5 border border-red-200 dark:border-red-900/50">
+                  {errorMessage}
+                </div>
+              ) : null}
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="submit"
+                  disabled={connectionState === 'connecting' || internetStatus === 'offline'}
+                  className="flex-1 min-h-[42px] px-3 py-1.5 rounded-xl bg-orange-600 hover:bg-orange-700 active:scale-[0.98] disabled:opacity-50 text-white font-bold text-xs flex items-center justify-center gap-1.5 transition-all whitespace-nowrap shrink-0"
+                >
+                  <Globe className="w-3.5 h-3.5" />
+                  <span>
+                    {connectionState === 'connecting' ? t.connection.connecting : mobileCopy.internetConnectBtn}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !radarExpanded;
+                    setRadarExpanded(next);
+                    if (next) onRescanRadar();
+                  }}
+                  className={`min-h-[42px] px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+                    radarExpanded
+                      ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200'
+                  }`}
+                >
+                  <Users className="w-3.5 h-3.5 text-orange-500" />
+                  <span>{mobileCopy.internetOnlinePeersBtn}</span>
+                </button>
+              </div>
+            </form>
+
+            {radarExpanded ? (
+              <RadarPanel
+                t={t}
+                mobileCopy={mobileCopy}
+                mode="internet"
+                radarPeers={radarPeers}
+                trustedContacts={trustedContacts}
+                channelCode={inputChannel || channelCode}
+                passcode={inputPass || passcode}
+                connectError={connectError}
+                onConnect={onConnect}
+                onConnectTrusted={onConnectTrusted}
+                onRemoveTrusted={onRemoveTrusted}
+                onSendCallRequest={onSendCallRequest}
+                onOpenWifiSettings={onOpenWifiSettings}
+                onRescanRadar={onRescanRadar}
+                offlineRole={offlineRole}
+                offlineOfferCode={offlineOfferCode}
+                offlineAnswerCode={offlineAnswerCode}
+                offlineConnected={offlineConnected}
+                offlineGenerating={offlineGenerating}
+                onStartOfflineHost={onStartOfflineHost}
+                onJoinOfflineHost={onJoinOfflineHost}
+                onCompleteOfflineHost={onCompleteOfflineHost}
+                onCloseOfflineDirect={onCloseOfflineDirect}
+              />
+            ) : null}
+          </div>
+        ) : (
+          <div className="flex flex-col gap-2.5">
+            {/* Dedicated Local Wi-Fi & Hotspot Workspace (Zero Internet Required) */}
+            <div className="bg-slate-900 text-white rounded-2xl border border-slate-700 p-3.5 flex flex-col gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Wifi className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span className="text-xs font-bold text-white truncate">
+                    {mobileCopy.hotspotMenuTitle}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onOpenWifiSettings();
+                    refreshLanNetworkStatus();
+                  }}
+                  className="min-h-[36px] px-3 py-1 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <Settings className="w-3.5 h-3.5" />
+                  <span>{mobileCopy.radarOpenWifiBtn}</span>
+                </button>
+              </div>
+
+              <p className="text-[11px] leading-relaxed text-slate-300">
+                {mobileCopy.hotspotWifiRule}
+              </p>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-emerald-300 border-t border-slate-800 pt-2">
+                <span className="flex items-center gap-1.5">
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>{mobileCopy.hotspotLanReadyStatus}</span>
+                </span>
+                {(lanIpHint || lanPeerCount > 0) ? (
+                  <span className="font-mono text-[10px] text-slate-300">
+                    {lanIpHint ? `${lanIpHint} · ` : ''}
+                    {lanPeerCount} LAN
+                  </span>
+                ) : null}
+              </div>
+
+              {/* 2-Tab Wi-Fi Switcher: Radar & Direct Hotspot Pair vs Local Wi-Fi LAN Group */}
+              <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-950 border border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHotspotSubTab('direct');
+                    onRescanRadar();
+                    refreshLanNetworkStatus();
+                  }}
+                  className={`min-h-[38px] px-2.5 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+                    hotspotSubTab === 'direct'
+                      ? 'bg-orange-600 text-white shadow-sm'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <Radar className="w-3.5 h-3.5" />
+                  <span className="truncate">{mobileCopy.hotspotTabDirect}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHotspotSubTab('lan-group')}
+                  className={`min-h-[38px] px-2.5 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+                    hotspotSubTab === 'lan-group'
+                      ? 'bg-orange-600 text-white shadow-sm'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <Wifi className="w-3.5 h-3.5" />
+                  <span className="truncate">{mobileCopy.hotspotTabLanGroup}</span>
+                </button>
+              </div>
+
+              {hotspotSubTab === 'lan-group' ? (
+                <form onSubmit={handleSubmitConnect} className="flex flex-col gap-2.5 pt-1">
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="flex flex-col gap-1">
+                      <span className="text-[11px] font-semibold text-slate-300 truncate">
+                        {mobileCopy.hotspotLanGroupLabel}
+                      </span>
+                      <input
+                        type="text"
+                        value={inputChannel}
+                        onChange={(e) => setInputChannel(e.target.value.toUpperCase())}
+                        placeholder="WIFI-01"
+                        required
+                        className="min-h-[40px] px-2.5 rounded-xl bg-slate-950 border border-slate-700 font-mono text-xs font-semibold text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                      />
+                    </label>
+                    <label className="flex flex-col gap-1">
+                      <span className="text-[11px] font-semibold text-slate-300 truncate">
+                        {mobileCopy.hotspotLanPinLabel}
+                      </span>
+                      <div className="relative flex items-center">
+                        <input
+                          type={showPass ? 'text' : 'password'}
+                          value={inputPass}
+                          onChange={(e) => setInputPass(e.target.value)}
+                          placeholder={t.connection.passcodePlaceholder}
+                          required
+                          minLength={4}
+                          className="w-full min-h-[40px] px-2.5 pe-9 rounded-xl bg-slate-950 border border-slate-700 font-mono text-xs text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowPass((v) => !v)}
+                          className="absolute end-0.5 min-h-[34px] min-w-[34px] flex items-center justify-center text-slate-400 hover:text-white"
+                          aria-label="Toggle passcode visibility"
+                        >
+                          {showPass ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        </button>
+                      </div>
+                    </label>
+                  </div>
+
+                  {errorMessage ? (
+                    <div className="text-[11px] font-medium text-red-300 bg-red-950/60 rounded-xl px-2.5 py-1.5 border border-red-800/70">
+                      {errorMessage}
+                    </div>
+                  ) : null}
+
+                  <button
+                    type="submit"
+                    disabled={connectionState === 'connecting'}
+                    className="w-full min-h-[42px] px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] disabled:opacity-60 text-white font-bold text-xs flex items-center justify-center gap-1.5 transition-all"
+                  >
+                    <Wifi className="w-4 h-4" />
+                    <span>
+                      {connectionState === 'connecting' ? t.connection.connecting : mobileCopy.hotspotConnectLanBtn}
+                    </span>
+                  </button>
+                </form>
+              ) : null}
             </div>
-          ) : null}
 
-          <div className="flex flex-wrap items-center gap-1.5">
-            <button
-              type="submit"
-              disabled={connectionState === 'connecting'}
-              className="flex-1 min-h-[40px] px-3 py-1.5 rounded-xl bg-orange-600 hover:bg-orange-700 active:scale-[0.98] disabled:opacity-60 text-white font-bold text-xs flex items-center justify-center gap-1.5 transition-all whitespace-nowrap shrink-0"
-            >
-              <Lock className="w-3.5 h-3.5" />
-              <span>
-                {connectionState === 'connecting' ? t.connection.connecting : t.connection.connectBtn}
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                const next = !radarExpanded;
-                setRadarExpanded(next);
-                if (next) onRescanRadar();
-              }}
-              className={`min-h-[40px] px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
-                radarExpanded
-                  ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200'
-              }`}
-            >
-              <Radar className="w-3.5 h-3.5 text-orange-500" />
-              <span>{mobileCopy.radarTitle}</span>
-            </button>
-            <button
-              type="button"
-              onClick={onLockScreen}
-              className="min-h-[40px] px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-bold flex items-center gap-1 whitespace-nowrap shrink-0"
-              title={t.security.screenLock}
-            >
-              <Lock className="w-3.5 h-3.5 text-orange-600" />
-              <span className="hidden sm:inline">{t.security.screenLock}</span>
-            </button>
+            {hotspotSubTab === 'direct' ? (
+              <RadarPanel
+                t={t}
+                mobileCopy={mobileCopy}
+                mode="hotspot"
+                radarPeers={radarPeers}
+                trustedContacts={trustedContacts}
+                channelCode={inputChannel || channelCode}
+                passcode={inputPass || passcode}
+                connectError={connectError}
+                onConnect={onConnect}
+                onConnectTrusted={onConnectTrusted}
+                onRemoveTrusted={onRemoveTrusted}
+                onSendCallRequest={onSendCallRequest}
+                onOpenWifiSettings={onOpenWifiSettings}
+                onRescanRadar={onRescanRadar}
+                offlineRole={offlineRole}
+                offlineOfferCode={offlineOfferCode}
+                offlineAnswerCode={offlineAnswerCode}
+                offlineConnected={offlineConnected}
+                offlineGenerating={offlineGenerating}
+                onStartOfflineHost={onStartOfflineHost}
+                onJoinOfflineHost={onJoinOfflineHost}
+                onCompleteOfflineHost={onCompleteOfflineHost}
+                onCloseOfflineDirect={onCloseOfflineDirect}
+              />
+            ) : null}
           </div>
-        </form>
+        )
       ) : (
         <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 px-3.5 py-2.5 flex flex-col gap-1.5">
           <div className="flex items-center justify-between gap-2">
@@ -891,6 +1314,10 @@ export function RadioTransceiverPanel({
                 </div>
                 <div className="flex flex-wrap items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
                   <span className="truncate">{deviceName}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    {mode === 'hotspot' || offlineConnected ? 'Wi-Fi / Hotspot' : 'Internet'}
+                  </span>
                   <span aria-hidden="true">·</span>
                   <span>
                     {isGroupCall ? mobileCopy.historyGroup : mobileCopy.historyOneToOne}
@@ -936,35 +1363,6 @@ export function RadioTransceiverPanel({
         </div>
       )}
 
-      {/* ShareIt-Style Live Radar & Hotspot Direct Pairing Right on Screen 1 */}
-      {!isLinkReady && radarExpanded ? (
-        <RadarPanel
-          t={t}
-          mobileCopy={mobileCopy}
-          mode={mode}
-          radarPeers={radarPeers}
-          trustedContacts={trustedContacts}
-          channelCode={inputChannel || channelCode}
-          passcode={inputPass || passcode}
-          connectError={connectError}
-          onConnect={onConnect}
-          onConnectTrusted={onConnectTrusted}
-          onRemoveTrusted={onRemoveTrusted}
-          onSendCallRequest={onSendCallRequest}
-          onOpenWifiSettings={onOpenWifiSettings}
-          onRescanRadar={onRescanRadar}
-          offlineRole={offlineRole}
-          offlineOfferCode={offlineOfferCode}
-          offlineAnswerCode={offlineAnswerCode}
-          offlineConnected={offlineConnected}
-          offlineGenerating={offlineGenerating}
-          onStartOfflineHost={onStartOfflineHost}
-          onJoinOfflineHost={onJoinOfflineHost}
-          onCompleteOfflineHost={onCompleteOfflineHost}
-          onCloseOfflineDirect={onCloseOfflineDirect}
-        />
-      ) : null}
-
       {/* Online Live Video Call Stage */}
       {showVideoStage ? (
         <section className="bg-slate-950 rounded-3xl border border-slate-800 p-3 flex flex-col gap-2.5 text-white">
@@ -988,8 +1386,8 @@ export function RadioTransceiverPanel({
                     onClick={handleToggleWideLens}
                     className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors whitespace-nowrap ${
                       cameraSettings.lensMode === 'wide'
-                        ? 'bg-orange-600 text-white'
-                        : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
+                        ? 'bg-orange-600 text-white shadow-sm'
+                        : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700'
                     }`}
                   >
                     <Maximize2 className="w-3 h-3" />
@@ -997,17 +1395,28 @@ export function RadioTransceiverPanel({
                   </button>
                   <button
                     type="button"
+                    onClick={() => handleSelectLensMode('standard')}
+                    className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors whitespace-nowrap ${
+                      cameraSettings.lensMode === 'standard'
+                        ? 'bg-orange-600 text-white shadow-sm'
+                        : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700'
+                    }`}
+                  >
+                    <span>{mobileCopy.lensStandard}</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={handleToggleMacroLens}
                     className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors whitespace-nowrap ${
                       cameraSettings.lensMode === 'macro'
-                        ? 'bg-orange-600 text-white'
-                        : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
+                        ? 'bg-orange-600 text-white shadow-sm'
+                        : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700'
                     }`}
                   >
                     <ZoomIn className="w-3 h-3" />
                     <span>{mobileCopy.lensMacro}</span>
                   </button>
-                  {callCameraInfo && callCameraInfo.rearCameras.length > 1 ? (
+                  {callFacingMode === 'environment' && callCameraInfo && callCameraInfo.rearCameras.length > 1 ? (
                     <button
                       type="button"
                       onClick={() => {
@@ -1016,12 +1425,12 @@ export function RadioTransceiverPanel({
                         const nextId = list[(currIdx + 1) % list.length].deviceId;
                         onUpdateCameraSettings({ customRearDeviceId: nextId });
                       }}
-                      className="min-h-[34px] px-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] font-bold whitespace-nowrap"
+                      className="min-h-[34px] px-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[10px] font-bold whitespace-nowrap"
                       title={callCameraInfo.label || 'Rear Sensor'}
                     >
                       {t.dir === 'rtl'
-                        ? `لنز (${Math.max(1, callCameraInfo.rearCameras.findIndex((c) => c.deviceId === callCameraInfo.activeDeviceId) + 1)}/${callCameraInfo.rearCameras.length})`
-                        : `Lens (${Math.max(1, callCameraInfo.rearCameras.findIndex((c) => c.deviceId === callCameraInfo.activeDeviceId) + 1)}/${callCameraInfo.rearCameras.length})`}
+                        ? `سنسور (${Math.max(1, callCameraInfo.rearCameras.findIndex((c) => c.deviceId === callCameraInfo.activeDeviceId) + 1)}/${callCameraInfo.rearCameras.length})`
+                        : `Sensor (${Math.max(1, callCameraInfo.rearCameras.findIndex((c) => c.deviceId === callCameraInfo.activeDeviceId) + 1)}/${callCameraInfo.rearCameras.length})`}
                     </button>
                   ) : null}
                   {(['720p', '1080p', '4k'] as CameraResolutionPreset[]).map((resKey) => (
@@ -1059,6 +1468,38 @@ export function RadioTransceiverPanel({
             </div>
           </div>
 
+          {/* Rear Camera LED / Flash Bar during Live Call (Works on Standard, Wide & Macro!) */}
+          {isVideoCallActive && callFacingMode === 'environment' ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-2 py-1.5 rounded-xl bg-slate-900 border border-slate-800">
+              <span className="text-[11px] font-bold text-amber-400 flex items-center gap-1.5 whitespace-nowrap">
+                <Flashlight className="w-3.5 h-3.5" />
+                <span>{mobileCopy.flashModeTitle}</span>
+              </span>
+              <div className="grid grid-cols-3 gap-1">
+                {(
+                  [
+                    ['off', mobileCopy.flashOff],
+                    ['auto', mobileCopy.flashAuto],
+                    ['always-on', mobileCopy.flashAlwaysOn],
+                  ] as Array<[FlashMode, string]>
+                ).map(([fKey, label]) => (
+                  <button
+                    key={fKey}
+                    type="button"
+                    onClick={() => handleSelectFlashMode(fKey)}
+                    className={`min-h-[30px] px-2.5 rounded-lg text-[10px] font-bold whitespace-nowrap transition-colors ${
+                      activeFlashMode === fKey
+                        ? 'bg-amber-500 text-slate-950 shadow-sm'
+                        : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : null}
+
           <div className="relative rounded-2xl overflow-hidden bg-slate-900 min-h-[220px] flex items-center justify-center">
             {remoteEntries.length > 0 ? (
               <div className="grid grid-cols-1 gap-2 w-full">
@@ -1067,7 +1508,7 @@ export function RadioTransceiverPanel({
                     key={peerId}
                     stream={stream}
                     muted={false}
-                    className="w-full max-h-[300px] object-cover rounded-xl"
+                    className="w-full max-h-[300px] object-contain rounded-xl"
                   />
                 ))}
               </div>
@@ -1075,19 +1516,34 @@ export function RadioTransceiverPanel({
               <img
                 src={remoteFrameEntries[0][1]}
                 alt="Remote live video"
-                className="w-full max-h-[300px] object-cover"
+                className="w-full max-h-[300px] object-contain"
               />
             ) : localVideoStream ? (
-              <StreamVideo
-                stream={localVideoStream}
-                muted
-                className="w-full max-h-[280px] object-cover opacity-90"
-              />
+              <div className="w-full max-h-[280px] overflow-hidden flex items-center justify-center">
+                <div
+                  style={{ transform: `scale(${cssCallPreviewScale})`, transformOrigin: 'center center' }}
+                  className="w-full transition-transform duration-150"
+                >
+                  <StreamVideo
+                    stream={localVideoStream}
+                    muted
+                    className={`w-full max-h-[280px] opacity-90 ${
+                      cameraSettings.lensMode === 'wide' ? 'object-contain' : 'object-cover'
+                    }`}
+                  />
+                </div>
+              </div>
             ) : null}
 
             {localVideoStream && (remoteEntries.length > 0 || remoteFrameEntries.length > 0) ? (
               <div className="absolute bottom-2.5 end-2.5 w-24 h-32 rounded-xl overflow-hidden border-2 border-white/80 shadow-lg bg-black">
-                <StreamVideo stream={localVideoStream} muted className="w-full h-full object-cover" />
+                <StreamVideo
+                  stream={localVideoStream}
+                  muted
+                  className={`w-full h-full ${
+                    cameraSettings.lensMode === 'wide' ? 'object-contain' : 'object-cover'
+                  }`}
+                />
               </div>
             ) : null}
           </div>
@@ -1278,14 +1734,28 @@ export function RadioTransceiverPanel({
                   triggerHaptic(15);
                   handleToggleWideLens();
                 }}
-                className={`min-h-[42px] w-[54px] sm:w-[72px] px-1.5 py-1 rounded-xl border text-[10px] sm:text-[11px] font-bold flex flex-col items-center justify-center gap-0.5 leading-tight transition-all active:scale-95 ${
+                className={`min-h-[28px] w-[64px] sm:w-[80px] px-1.5 py-0.5 rounded-lg border text-[10px] font-bold flex items-center justify-center gap-1 leading-tight transition-all active:scale-95 ${
                   cameraSettings.lensMode === 'wide'
                     ? 'bg-orange-600 border-orange-400 text-white shadow-sm'
-                    : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700'
+                    : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-600 text-slate-900 dark:text-slate-100 hover:border-orange-500'
                 }`}
               >
-                <Maximize2 className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate max-w-full">{mobileCopy.lensWide}</span>
+                <Maximize2 className="w-3 h-3 shrink-0" />
+                <span className="truncate">{mobileCopy.lensWide}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  triggerHaptic(15);
+                  handleSelectLensMode('standard');
+                }}
+                className={`min-h-[28px] w-[64px] sm:w-[80px] px-1.5 py-0.5 rounded-lg border text-[10px] font-bold flex items-center justify-center gap-1 leading-tight transition-all active:scale-95 ${
+                  cameraSettings.lensMode === 'standard'
+                    ? 'bg-orange-600 border-orange-400 text-white shadow-sm'
+                    : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-600 text-slate-900 dark:text-slate-100 hover:border-orange-500'
+                }`}
+              >
+                <span className="truncate">{mobileCopy.lensStandard}</span>
               </button>
               <button
                 type="button"
@@ -1293,14 +1763,14 @@ export function RadioTransceiverPanel({
                   triggerHaptic(15);
                   handleToggleMacroLens();
                 }}
-                className={`min-h-[42px] w-[54px] sm:w-[72px] px-1.5 py-1 rounded-xl border text-[10px] sm:text-[11px] font-bold flex flex-col items-center justify-center gap-0.5 leading-tight transition-all active:scale-95 ${
+                className={`min-h-[28px] w-[64px] sm:w-[80px] px-1.5 py-0.5 rounded-lg border text-[10px] font-bold flex items-center justify-center gap-1 leading-tight transition-all active:scale-95 ${
                   cameraSettings.lensMode === 'macro'
                     ? 'bg-orange-600 border-orange-400 text-white shadow-sm'
-                    : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700'
+                    : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-600 text-slate-900 dark:text-slate-100 hover:border-orange-500'
                 }`}
               >
-                <ZoomIn className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate max-w-full">{mobileCopy.lensMacro}</span>
+                <ZoomIn className="w-3 h-3 shrink-0" />
+                <span className="truncate">{mobileCopy.lensMacro}</span>
               </button>
             </div>
           </div>
@@ -1368,47 +1838,94 @@ export function RadioTransceiverPanel({
         </div>
 
         {/* Direct Field Media Actions Right on Screen 1: Camera / Gallery Photo / Unlimited Video */}
-        <div className="w-full grid grid-cols-3 gap-2">
-          <button
-            type="button"
-            onClick={() => void startCameraStream(cameraFacing)}
-            className="min-h-[44px] px-2.5 py-2 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 font-bold text-xs flex items-center justify-center gap-1.5 transition-all active:scale-95 whitespace-nowrap"
-          >
-            <Camera className="w-4 h-4 text-orange-500 shrink-0" />
-            <span className="truncate">{mobileCopy.quickCamera}</span>
-          </button>
-          <button
-            type="button"
-            disabled={!isLinkReady || quickMediaBusy}
-            onClick={() => quickPhotoInputRef.current?.click()}
-            className="min-h-[44px] px-2.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-45 text-slate-900 dark:text-slate-100 font-bold text-xs flex items-center justify-center gap-1.5 transition-all active:scale-95 whitespace-nowrap"
-          >
-            <ImagePlus className="w-4 h-4 text-orange-600 shrink-0" />
-            <span className="truncate">{t.media.uploadPhoto}</span>
-          </button>
-          <button
-            type="button"
-            disabled={!isLinkReady || quickMediaBusy}
-            onClick={() => quickVideoInputRef.current?.click()}
-            className="min-h-[44px] px-2.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-45 text-slate-900 dark:text-slate-100 font-bold text-xs flex items-center justify-center gap-1.5 transition-all active:scale-95 whitespace-nowrap"
-          >
-            <Film className="w-4 h-4 text-orange-600 shrink-0" />
-            <span className="truncate">{mobileCopy.sendVideoBtn}</span>
-          </button>
-          <input
-            ref={quickPhotoInputRef}
-            type="file"
-            accept="image/*"
-            className="hidden"
-            onChange={handleQuickPhotoPick}
-          />
-          <input
-            ref={quickVideoInputRef}
-            type="file"
-            accept="video/*"
-            className="hidden"
-            onChange={handleQuickVideoPick}
-          />
+        <div className="w-full flex flex-col gap-2">
+          <div className="w-full grid grid-cols-3 gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setMediaSendError(null);
+                void startCameraStream(cameraFacing);
+              }}
+              className="min-h-[44px] px-2.5 py-2 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 font-bold text-xs flex items-center justify-center gap-1.5 transition-all active:scale-95 whitespace-nowrap"
+            >
+              <Camera className="w-4 h-4 text-orange-500 shrink-0" />
+              <span className="truncate">{mobileCopy.quickCamera}</span>
+            </button>
+            <button
+              type="button"
+              disabled={quickMediaBusy}
+              onClick={() => {
+                if (!isLinkReady) {
+                  setMediaSendError(t.radio.connectFirstHint);
+                  return;
+                }
+                setMediaSendError(null);
+                quickPhotoInputRef.current?.click();
+              }}
+              className="min-h-[44px] px-2.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-50 text-slate-900 dark:text-slate-100 font-bold text-xs flex items-center justify-center gap-1.5 transition-all active:scale-95 whitespace-nowrap"
+            >
+              <ImagePlus className="w-4 h-4 text-orange-600 shrink-0" />
+              <span className="truncate">{t.media.uploadPhoto}</span>
+            </button>
+            <button
+              type="button"
+              disabled={quickMediaBusy}
+              onClick={() => {
+                if (!isLinkReady) {
+                  setMediaSendError(t.radio.connectFirstHint);
+                  return;
+                }
+                setMediaSendError(null);
+                quickVideoInputRef.current?.click();
+              }}
+              className="min-h-[44px] px-2.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-50 text-slate-900 dark:text-slate-100 font-bold text-xs flex items-center justify-center gap-1.5 transition-all active:scale-95 whitespace-nowrap"
+            >
+              <Film className="w-4 h-4 text-orange-600 shrink-0" />
+              <span className="truncate">{mobileCopy.sendVideoBtn}</span>
+            </button>
+            <input
+              ref={quickPhotoInputRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={handleQuickPhotoPick}
+            />
+            <input
+              ref={quickVideoInputRef}
+              type="file"
+              accept="video/*,.mp4,.mov,.webm,.mkv,.3gp"
+              className="hidden"
+              onChange={handleQuickVideoPick}
+            />
+          </div>
+
+          {uploadProgress !== null ? (
+            <div className="w-full rounded-xl bg-orange-50 dark:bg-orange-950/30 border border-orange-200 dark:border-orange-900/50 px-3 py-2 flex flex-col gap-1">
+              <div className="flex items-center justify-between text-[11px] font-bold text-orange-700 dark:text-orange-400">
+                <span>{mobileCopy.uploadingMediaProgress}</span>
+                <span className="font-mono tabular-nums">{uploadProgress}%</span>
+              </div>
+              <div className="h-1.5 w-full bg-orange-200 dark:bg-slate-800 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-orange-600 transition-all duration-150"
+                  style={{ width: `${uploadProgress}%` }}
+                />
+              </div>
+            </div>
+          ) : null}
+
+          {mediaSendError ? (
+            <div className="w-full text-[11px] font-semibold text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/50 rounded-xl px-3 py-1.5 flex items-center justify-between gap-2">
+              <span>{mediaSendError}</span>
+              <button
+                type="button"
+                onClick={() => setMediaSendError(null)}
+                className="text-amber-600 dark:text-amber-400"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          ) : null}
         </div>
 
         {/* Full Encrypted Text Message Composer + Feed Right Inside Radio Tab */}
@@ -1657,19 +2174,6 @@ export function RadioTransceiverPanel({
               <div className="flex items-center gap-1.5 shrink-0">
                 {cameraStreamActive ? (
                   <>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onUpdateCameraSettings({ torchEnabled: !cameraSettings.torchEnabled })
-                      }
-                      className={`min-h-[38px] px-2.5 rounded-xl text-xs font-semibold flex items-center gap-1 ${
-                        cameraSettings.torchEnabled
-                          ? 'bg-amber-500 text-slate-950'
-                          : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200'
-                      }`}
-                    >
-                      <Flashlight className="w-4 h-4" />
-                    </button>
                     {!isRecordingVideo && cameraFacing === 'environment' && rearCameras.length > 1 ? (
                       <button
                         type="button"
@@ -1678,8 +2182,8 @@ export function RadioTransceiverPanel({
                         title={camActiveLabel || 'Rear Sensor'}
                       >
                         {t.dir === 'rtl'
-                          ? `لنز (${rearCameras.findIndex((c) => c.deviceId === activeDeviceId) + 1}/${rearCameras.length})`
-                          : `Lens (${rearCameras.findIndex((c) => c.deviceId === activeDeviceId) + 1}/${rearCameras.length})`}
+                          ? `سنسور (${Math.max(1, rearCameras.findIndex((c) => c.deviceId === activeDeviceId) + 1)}/${rearCameras.length})`
+                          : `Lens (${Math.max(1, rearCameras.findIndex((c) => c.deviceId === activeDeviceId) + 1)}/${rearCameras.length})`}
                       </button>
                     ) : null}
                     {!isRecordingVideo ? (
@@ -1716,28 +2220,62 @@ export function RadioTransceiverPanel({
                 <button
                   key={lensKey}
                   type="button"
-                  onClick={() => {
-                    const nextZoom =
-                      lensKey === 'macro' ? Math.max(2.2, cameraSettings.zoomLevel) : 1.0;
-                    onUpdateCameraSettings({
-                      lensMode: lensKey,
-                      zoomLevel: nextZoom,
-                      customRearDeviceId: undefined,
-                    });
-                    if (cameraStreamActive && !isRecordingVideo) {
-                      void startCameraStream(cameraFacing, lensKey, activeResolutionPreset, '');
-                    }
-                  }}
+                  disabled={isRecordingVideo}
+                  onClick={() => handleSelectLensMode(lensKey)}
                   className={`min-h-[38px] px-2 rounded-lg text-xs font-bold whitespace-nowrap transition-all ${
                     cameraSettings.lensMode === lensKey
                       ? 'bg-orange-600 text-white shadow-sm'
-                      : 'text-slate-700 dark:text-slate-300'
+                      : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700/70'
                   }`}
                 >
                   {label}
                 </button>
               ))}
             </div>
+
+            {/* 4-Mode LED / Flash Selector for Rear Cameras (Standard, Wide & Macro) */}
+            {cameraFacing === 'environment' ? (
+              <div className="flex flex-col gap-1.5 p-2 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700">
+                <div className="flex items-center justify-between text-[11px] font-bold text-slate-700 dark:text-slate-200">
+                  <span className="flex items-center gap-1.5">
+                    <Flashlight className="w-3.5 h-3.5 text-amber-500" />
+                    <span>{mobileCopy.flashModeTitle}</span>
+                  </span>
+                  <span className="text-[10px] font-mono text-amber-600 dark:text-amber-400">
+                    {activeFlashMode === 'off'
+                      ? mobileCopy.flashOff
+                      : activeFlashMode === 'auto'
+                        ? mobileCopy.flashAuto
+                        : activeFlashMode === 'on-capture'
+                          ? mobileCopy.flashOnCapture
+                          : mobileCopy.flashAlwaysOn}
+                  </span>
+                </div>
+                <div className="grid grid-cols-4 gap-1">
+                  {(
+                    [
+                      ['off', mobileCopy.flashOff],
+                      ['auto', mobileCopy.flashAuto],
+                      ['on-capture', mobileCopy.flashOnCapture],
+                      ['always-on', mobileCopy.flashAlwaysOn],
+                    ] as Array<[FlashMode, string]>
+                  ).map(([fKey, fLabel]) => (
+                    <button
+                      key={fKey}
+                      type="button"
+                      onClick={() => handleSelectFlashMode(fKey)}
+                      className={`min-h-[34px] px-1.5 rounded-lg text-[10px] font-bold whitespace-nowrap transition-all ${
+                        activeFlashMode === fKey
+                          ? 'bg-amber-500 text-slate-950 shadow-sm'
+                          : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                      }`}
+                    >
+                      {fLabel}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : null}
 
             {/* Real Resolution Switcher: 720p / 1080p / 4K */}
             <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-slate-800">
@@ -1801,7 +2339,9 @@ export function RadioTransceiverPanel({
                       transform: `scale(${cssModalPreviewScale})`,
                       transformOrigin: 'center center',
                     }}
-                    className="w-full max-h-[300px] object-cover block transition-transform duration-150"
+                    className={`w-full max-h-[300px] block transition-transform duration-150 ${
+                      cameraSettings.lensMode === 'wide' ? 'object-contain' : 'object-cover'
+                    }`}
                   />
                 </div>
                 {camActiveLabel ? (
@@ -1823,14 +2363,16 @@ export function RadioTransceiverPanel({
                     <>
                       <button
                         type="button"
+                        disabled={flashTriggering}
                         onClick={() => void handleCaptureQuickPhoto()}
-                        className="min-h-[46px] px-4 py-2 rounded-xl bg-orange-600 hover:bg-orange-500 text-white font-bold text-xs sm:text-sm flex items-center gap-2 shadow-lg whitespace-nowrap"
+                        className="min-h-[46px] px-4 py-2 rounded-xl bg-orange-600 hover:bg-orange-500 disabled:opacity-60 text-white font-bold text-xs sm:text-sm flex items-center gap-2 shadow-lg whitespace-nowrap"
                       >
                         <Camera className="w-4 h-4" />
                         <span>{t.media.captureSend}</span>
                       </button>
                       <button
                         type="button"
+                        disabled={flashTriggering}
                         onClick={() => void handleStartQuickVideoRecording()}
                         className="min-h-[46px] px-4 py-2 rounded-xl bg-slate-900 border border-white/25 text-white font-bold text-xs sm:text-sm flex items-center gap-2 shadow-lg whitespace-nowrap"
                       >

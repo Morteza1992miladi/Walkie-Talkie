@@ -308,14 +308,16 @@ export function RadarPanel({
             <RefreshCw className={`w-3.5 h-3.5 ${rescanningRadar ? 'animate-spin' : ''}`} />
             <span>{t.dir === 'rtl' ? (rescanningRadar ? 'در حال جستجو...' : 'اسکن مجدد') : (rescanningRadar ? 'Scanning...' : 'Rescan')}</span>
           </button>
-          <button
-            type="button"
-            onClick={onOpenWifiSettings}
-            className="min-h-[36px] px-2.5 py-1 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0"
-          >
-            <Settings className="w-3.5 h-3.5 text-orange-600" />
-            <span>{mobileCopy.radarOpenWifiBtn}</span>
-          </button>
+          {mode === 'hotspot' ? (
+            <button
+              type="button"
+              onClick={onOpenWifiSettings}
+              className="min-h-[36px] px-2.5 py-1 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <Settings className="w-3.5 h-3.5 text-orange-600" />
+              <span>{mobileCopy.radarOpenWifiBtn}</span>
+            </button>
+          ) : null}
         </div>
       </div>
 
@@ -649,7 +651,8 @@ export function RadarPanel({
         </div>
       ) : null}
 
-      {/* Direct Zero-Internet QR & Code Fallback Right on Main Screen */}
+      {/* Direct Zero-Internet QR & Code Fallback Right on Main Screen (Wi-Fi / Hotspot Mode Only) */}
+      {mode === 'hotspot' ? (
       <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-col gap-2.5">
         <button
           type="button"
@@ -769,6 +772,7 @@ export function RadarPanel({
           </div>
         ) : null}
       </div>
+      ) : null}
     </section>
   );
 }

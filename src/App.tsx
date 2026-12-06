@@ -120,7 +120,18 @@ export default function App() {
   const [cameraSettings, setCameraSettings] = useState<CameraSettings>(() => {
     try {
       const saved = localStorage.getItem('wavelink_camera_config');
-      if (saved) return JSON.parse(saved) as CameraSettings;
+      if (saved) {
+        const parsed = JSON.parse(saved) as Partial<CameraSettings>;
+        return {
+          lensMode: parsed.lensMode ?? 'standard',
+          zoomLevel: typeof parsed.zoomLevel === 'number' ? parsed.zoomLevel : 1.0,
+          torchEnabled: Boolean(parsed.torchEnabled),
+          flashMode: parsed.flashMode ?? (parsed.torchEnabled ? 'always-on' : 'off'),
+          highResVideo: parsed.highResVideo ?? true,
+          resolutionPreset: parsed.resolutionPreset,
+          customRearDeviceId: parsed.customRearDeviceId,
+        };
+      }
     } catch {
       // ignore
     }
@@ -128,6 +139,7 @@ export default function App() {
       lensMode: 'standard',
       zoomLevel: 1.0,
       torchEnabled: false,
+      flashMode: 'off',
       highResVideo: true,
     };
   });
@@ -456,6 +468,8 @@ export default function App() {
                 }
                 offlineConnected={intercom.offlineConnected}
                 isVideoCallActive={intercom.isVideoCallActive}
+                callFacingMode={intercom.callFacingMode}
+                onSetCallFacingMode={intercom.setCallFacingMode}
                 localVideoStream={intercom.localVideoStream}
                 remoteVideoStreams={intercom.remoteVideoStreams}
                 remoteVideoFrames={intercom.remoteVideoFrames}

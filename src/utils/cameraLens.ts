@@ -8,6 +8,7 @@ export interface NativeCameraInfo {
   maxHeight: number;
   minZoom: number;
   maxZoom: number;
+  hasTorch?: boolean;
 }
 
 export interface NativeCameraLensMap {
@@ -26,6 +27,7 @@ export interface CameraHardwareProfile {
   maxZoom: number;
   supportsManualFocus: boolean;
   minFocusDistance: number;
+  supportsTorch: boolean;
 }
 
 export interface AcquiredCameraResult {
@@ -35,6 +37,7 @@ export interface AcquiredCameraResult {
   activeDeviceId: string;
   activeLabel: string;
   hardwareZoomSupported: boolean;
+  torchSupported: boolean;
   minZoom: number;
   maxZoom: number;
   appliedZoom: number;
@@ -42,15 +45,22 @@ export interface AcquiredCameraResult {
 }
 
 const probeCache = new Map<string, CameraHardwareProfile>();
+let brightnessCanvas: HTMLCanvasElement | null = null;
+
+function getNativeCameraBridge() {
+  return (
+    window as unknown as {
+      WaveLinkNative?: {
+        getCameraLensMap?: () => string;
+        setTorch?: (enabled: boolean) => boolean;
+      };
+    }
+  ).WaveLinkNative;
+}
 
 function getNativeCameraMap(): NativeCameraLensMap | null {
   try {
-    const native = (
-      window as unknown as {
-        WaveLinkNative?: { getCameraLensMap?: () => string };
-      }
-    ).WaveLinkNative;
-    const raw = native?.getCameraLensMap?.();
+    const raw = getNativeCameraBridge()?.getCameraLensMap?.();
     if (!raw) return null;
     return JSON.parse(raw) as NativeCameraLensMap;
   } catch {
@@ -80,7 +90,6 @@ function matchCamera2IdToDevice(
   camera2Id: string | undefined,
 ): string | undefined {
   if (!camera2Id) return undefined;
-  // Android Chromium labels rear sensors as "camera2 0, facing back", "camera2 2, facing back", etc.
   const exactPattern = new RegExp(`(?:^|\\b|camera2\\s*)${camera2Id}(?:\\b|,|$)`, 'i');
   const found = rearDevices.find((d) => exactPattern.test(d.label));
   if (found) return found.deviceId;
@@ -121,6 +130,7 @@ async function probeDeviceCapabilities(device: MediaDeviceInfo): Promise<CameraH
       maxZoom,
       supportsManualFocus: focusModes.includes('manual'),
       minFocusDistance: typeof fdCaps?.min === 'number' ? fdCaps.min : 1,
+      supportsTorch: Boolean(caps.torch),
     };
     probeCache.set(device.deviceId, profile);
     return profile;
@@ -137,6 +147,7 @@ async function probeDeviceCapabilities(device: MediaDeviceInfo): Promise<CameraH
 export async function resolveRearDeviceId(
   lensMode: LensMode,
   customRearDeviceId?: string,
+  preferTorch = false,
 ): Promise<{ targetDeviceId?: string; rearCameras: MediaDeviceInfo[] }> {
   const rearCameras = await listRearCameras();
   if (customRearDeviceId && rearCameras.some((d) => d.deviceId === customRearDeviceId)) {
@@ -144,11 +155,11 @@ export async function resolveRearDeviceId(
   }
 
   // 1. Check explicit descriptive browser labels first
-  if (lensMode === 'wide') {
+  if (lensMode === 'wide' && !preferTorch) {
     const labeledWide = rearCameras.find((d) => /ultra|wide|0\.5|0\.6/i.test(d.label));
     if (labeledWide) return { targetDeviceId: labeledWide.deviceId, rearCameras };
   }
-  if (lensMode === 'macro') {
+  if (lensMode === 'macro' && !preferTorch) {
     const labeledMacro = rearCameras.find((d) => /macro|close/i.test(d.label));
     if (labeledMacro) return { targetDeviceId: labeledMacro.deviceId, rearCameras };
   }
@@ -156,6 +167,18 @@ export async function resolveRearDeviceId(
   // 2. Check exact Android Camera2 hardware map via WaveLinkNative
   const nativeMap = getNativeCameraMap();
   if (nativeMap && rearCameras.length > 0) {
+    // If flash/torch is requested, check whether logical primary camera supports 0.6x-10x optical zoom WITH torch!
+    if (preferTorch && nativeMap.standardId && nativeMap.cameras) {
+      const stdMeta = nativeMap.cameras.find((c) => c.id === nativeMap.standardId);
+      const targetMetaId =
+        lensMode === 'wide' ? nativeMap.wideId : lensMode === 'macro' ? nativeMap.macroId : nativeMap.standardId;
+      const targetMeta = nativeMap.cameras.find((c) => c.id === targetMetaId);
+      if (stdMeta?.hasTorch && targetMeta && targetMeta.hasTorch === false) {
+        const stdMatched = matchCamera2IdToDevice(rearCameras, nativeMap.standardId);
+        if (stdMatched) return { targetDeviceId: stdMatched, rearCameras };
+      }
+    }
+
     const camId =
       lensMode === 'wide'
         ? nativeMap.wideId
@@ -175,6 +198,10 @@ export async function resolveRearDeviceId(
         if (p) profiles.push(p);
       }
       if (profiles.length > 1) {
+        if (preferTorch) {
+          const torchWide = profiles.find((p) => p.supportsTorch && p.minZoom < 0.95);
+          if (lensMode === 'wide' && torchWide) return { targetDeviceId: torchWide.deviceId, rearCameras };
+        }
         if (lensMode === 'wide') {
           const minZoomCam = profiles.find((p) => p.minZoom < 0.95);
           if (minZoomCam) return { targetDeviceId: minZoomCam.deviceId, rearCameras };
@@ -182,12 +209,14 @@ export async function resolveRearDeviceId(
         }
         if (lensMode === 'macro') {
           const dedicatedMacro = profiles.find(
-            (p, i) => i > 0 && p.maxWidth <= 2560 && p.maxHeight <= 1920,
+            (p, i) => i > 0 && p.maxWidth <= 2560 && p.maxHeight <= 1920 && (!preferTorch || p.supportsTorch),
           );
           if (dedicatedMacro) return { targetDeviceId: dedicatedMacro.deviceId, rearCameras };
-          const manualCam = profiles.find((p) => p.supportsManualFocus && p.minFocusDistance <= 0.15);
+          const manualCam = profiles.find(
+            (p) => p.supportsManualFocus && p.minFocusDistance <= 0.15 && (!preferTorch || p.supportsTorch),
+          );
           if (manualCam) return { targetDeviceId: manualCam.deviceId, rearCameras };
-          if (profiles.length >= 3) {
+          if (!preferTorch && profiles.length >= 3) {
             return { targetDeviceId: profiles[profiles.length - 1].deviceId, rearCameras };
           }
         }
@@ -218,6 +247,64 @@ export function getDesiredResolution(
     : { width: 1280, height: 720, maxCaptureDim: 1280 };
 }
 
+export async function setTrackTorch(
+  track: MediaStreamTrack | undefined | null,
+  enabled: boolean,
+): Promise<boolean> {
+  if (track && track.readyState === 'live') {
+    const caps = (track.getCapabilities?.() ?? {}) as Record<string, unknown>;
+    if (caps.torch) {
+      try {
+        await track.applyConstraints({
+          advanced: [{ torch: enabled } as MediaTrackConstraintSet],
+        });
+        return true;
+      } catch {
+        try {
+          await track.applyConstraints({ torch: enabled } as MediaTrackConstraints);
+          return true;
+        } catch {
+          // fall through to native
+        }
+      }
+    }
+  }
+  try {
+    const native = getNativeCameraBridge();
+    if (native?.setTorch) {
+      return Boolean(native.setTorch(enabled));
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+export function estimateVideoBrightness(video: HTMLVideoElement | null | undefined): number {
+  if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
+    return 128;
+  }
+  try {
+    if (!brightnessCanvas) {
+      brightnessCanvas = document.createElement('canvas');
+      brightnessCanvas.width = 32;
+      brightnessCanvas.height = 24;
+    }
+    const ctx = brightnessCanvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return 128;
+    ctx.drawImage(video, 0, 0, 32, 24);
+    const data = ctx.getImageData(0, 0, 32, 24).data;
+    let sum = 0;
+    const pixels = data.length / 4;
+    for (let i = 0; i < data.length; i += 4) {
+      sum += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+    }
+    return pixels > 0 ? sum / pixels : 128;
+  } catch {
+    return 128;
+  }
+}
+
 export async function applyLiveLensConstraints(
   track: MediaStreamTrack,
   options: {
@@ -229,6 +316,7 @@ export async function applyLiveLensConstraints(
   },
 ): Promise<{
   hardwareZoomSupported: boolean;
+  torchSupported: boolean;
   minZoom: number;
   maxZoom: number;
   appliedZoom: number;
@@ -259,24 +347,38 @@ export async function applyLiveLensConstraints(
 
   const clampedZoom = Math.max(minZoom, Math.min(maxZoom, requestedZoom));
 
-  // Step 1: Apply target resolution independently
+  // Step 1: Apply resolution (and full 4:3 readout in Wide when sensor doesn't expose <1x optical zoom)
   try {
-    await track.applyConstraints({
-      width: { ideal: targetW },
-      height: { ideal: targetH },
-    });
+    if (options.lensMode === 'wide' && minZoom >= 0.99) {
+      const wideW = Math.min(wRange?.max ?? 2560, desired.width);
+      const wideH = Math.min(hRange?.max ?? 1920, Math.round((wideW * 3) / 4));
+      await track.applyConstraints({
+        width: { ideal: wideW },
+        height: { ideal: wideH },
+        aspectRatio: { ideal: 4 / 3 },
+      });
+    } else {
+      await track.applyConstraints({
+        width: { ideal: targetW },
+        height: { ideal: targetH },
+      });
+    }
   } catch {
     // ignore if hardware locks stream dimensions
   }
 
-  // Step 2: Apply hardware zoom independently (enables 0.5x/0.6x Wide on logical multi-cam)
+  // Step 2: Apply hardware zoom using both advanced[] and top-level forms for Android WebView compatibility
   if (hasHardwareZoom) {
     try {
       await track.applyConstraints({
         advanced: [{ zoom: clampedZoom } as MediaTrackConstraintSet],
       });
     } catch {
-      // ignore if zoom step rejected
+      try {
+        await track.applyConstraints({ zoom: clampedZoom } as MediaTrackConstraints);
+      } catch {
+        // ignore if zoom step rejected
+      }
     }
   }
 
@@ -314,19 +416,15 @@ export async function applyLiveLensConstraints(
   }
 
   // Step 4: Apply torch independently
-  if (caps.torch) {
-    try {
-      await track.applyConstraints({
-        advanced: [{ torch: options.torchEnabled } as MediaTrackConstraintSet],
-      });
-    } catch {
-      // ignore
-    }
+  const torchSupported = Boolean(caps.torch || getNativeCameraBridge()?.setTorch);
+  if (caps.torch || options.torchEnabled) {
+    await setTrackTorch(track, options.torchEnabled);
   }
 
   const finalSettings = track.getSettings?.() ?? {};
   return {
     hardwareZoomSupported: hasHardwareZoom,
+    torchSupported,
     minZoom,
     maxZoom,
     appliedZoom:
@@ -343,6 +441,7 @@ export async function acquireHardwareLensStream(options: {
   lensMode: LensMode;
   zoomLevel: number;
   torchEnabled: boolean;
+  preferTorch?: boolean;
   resolutionPreset?: CameraResolutionPreset;
   customRearDeviceId?: string;
   purpose: 'capture' | 'call';
@@ -353,7 +452,11 @@ export async function acquireHardwareLensStream(options: {
   let rearCameras: MediaDeviceInfo[] = [];
 
   if (options.facing === 'environment') {
-    const resolved = await resolveRearDeviceId(options.lensMode, options.customRearDeviceId);
+    const resolved = await resolveRearDeviceId(
+      options.lensMode,
+      options.customRearDeviceId,
+      Boolean(options.preferTorch || options.torchEnabled),
+    );
     targetDeviceId = resolved.targetDeviceId;
     rearCameras = resolved.rearCameras;
   }
@@ -377,17 +480,28 @@ export async function acquireHardwareLensStream(options: {
       audio: Boolean(options.withAudio),
     });
   } catch {
-    stream = await navigator.mediaDevices.getUserMedia({
-      video: {
-        facingMode: { ideal: options.facing },
-        width: { ideal: Math.min(1920, desired.width) },
-        height: { ideal: Math.min(1080, desired.height) },
-      },
-      audio: Boolean(options.withAudio),
-    });
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: options.facing },
+          width: { ideal: Math.min(1920, desired.width) },
+          height: { ideal: Math.min(1080, desired.height) },
+        },
+        audio: Boolean(options.withAudio),
+      });
+    } catch {
+      // Fallback without audio if mic is already locked by VoIP stream during video capture
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: options.facing },
+          width: { ideal: Math.min(1280, desired.width) },
+          height: { ideal: Math.min(720, desired.height) },
+        },
+        audio: false,
+      });
+    }
   }
 
-  // Re-enumerate after permission grant so labels ("camera2 X") are populated
   if (options.facing === 'environment') {
     rearCameras = await listRearCameras();
   }
@@ -395,6 +509,7 @@ export async function acquireHardwareLensStream(options: {
   const track = stream.getVideoTracks()[0];
   let liveInfo = {
     hardwareZoomSupported: false,
+    torchSupported: false,
     minZoom: 1,
     maxZoom: 1,
     appliedZoom: 1,
@@ -423,6 +538,7 @@ export async function acquireHardwareLensStream(options: {
     activeDeviceId,
     activeLabel,
     hardwareZoomSupported: liveInfo.hardwareZoomSupported,
+    torchSupported: liveInfo.torchSupported,
     minZoom: liveInfo.minZoom,
     maxZoom: liveInfo.maxZoom,
     appliedZoom: liveInfo.appliedZoom,

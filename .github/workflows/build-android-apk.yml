@@ -40,7 +40,10 @@ jobs:
             'android.permission.INTERNET',
             'android.permission.RECORD_AUDIO',
             'android.permission.CAMERA',
+            'android.permission.FLASHLIGHT',
             'android.permission.MODIFY_AUDIO_SETTINGS',
+            'android.permission.READ_MEDIA_VIDEO',
+            'android.permission.READ_MEDIA_IMAGES',
             'android.permission.ACCESS_NETWORK_STATE',
             'android.permission.ACCESS_WIFI_STATE',
             'android.permission.CHANGE_WIFI_STATE',
@@ -60,6 +63,9 @@ jobs:
             if (!xml.includes(p)) {
               xml = xml.replace('<application', tag + '\n    <application');
             }
+          }
+          if (!xml.includes('READ_EXTERNAL_STORAGE')) {
+            xml = xml.replace('<application', '<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />\n    <application');
           }
           if (!xml.includes('KeepAliveService')) {
             const svc = '<service android:name=".KeepAliveService" android:exported="false" android:stopWithTask="false" android:foregroundServiceType="mediaPlayback|microphone" />';
@@ -761,7 +767,13 @@ jobs:
               if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) needed.add(Manifest.permission.RECORD_AUDIO);
               if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) needed.add(Manifest.permission.CAMERA);
               if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) needed.add(Manifest.permission.ACCESS_FINE_LOCATION);
-              if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) needed.add(Manifest.permission.POST_NOTIFICATIONS);
+              if (Build.VERSION.SDK_INT >= 33) {
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) needed.add(Manifest.permission.POST_NOTIFICATIONS);
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VIDEO) != PackageManager.PERMISSION_GRANTED) needed.add(Manifest.permission.READ_MEDIA_VIDEO);
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_IMAGES) != PackageManager.PERMISSION_GRANTED) needed.add(Manifest.permission.READ_MEDIA_IMAGES);
+              } else {
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) needed.add(Manifest.permission.READ_EXTERNAL_STORAGE);
+              }
               if (!needed.isEmpty()) ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), 1001);
               if (getBridge() != null && getBridge().getWebView() != null) {
                 getBridge().getWebView().getSettings().setMediaPlaybackRequiresUserGesture(false);
@@ -930,6 +942,9 @@ jobs:
                         }
                       }
 
+                      Boolean flashAvail = cc.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+                      boolean hasTorch = flashAvail != null && flashAvail;
+
                       JSONObject item = new JSONObject();
                       item.put("id", id);
                       item.put("focalLength", focal);
@@ -938,6 +953,7 @@ jobs:
                       item.put("maxHeight", maxH);
                       item.put("minZoom", minZ);
                       item.put("maxZoom", maxZ);
+                      item.put("hasTorch", hasTorch);
                       arr.put(item);
 
                       int area = maxW * maxH;
@@ -987,6 +1003,24 @@ jobs:
                 } catch (Exception e) {
                   return "{}";
                 }
+              }
+
+              @JavascriptInterface
+              public boolean setTorch(boolean enabled) {
+                try {
+                  CameraManager cm = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
+                  if (cm == null) return false;
+                  for (String id : cm.getCameraIdList()) {
+                    CameraCharacteristics cc = cm.getCameraCharacteristics(id);
+                    Integer facing = cc.get(CameraCharacteristics.LENS_FACING);
+                    Boolean hasFlash = cc.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+                    if (facing != null && facing == CameraCharacteristics.LENS_FACING_BACK && hasFlash != null && hasFlash) {
+                      cm.setTorchMode(id, enabled);
+                      return true;
+                    }
+                  }
+                } catch (Exception ignored) {}
+                return false;
               }
 
               @JavascriptInterface

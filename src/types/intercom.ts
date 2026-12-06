@@ -44,12 +44,15 @@ export type AudioQuality = 'standard' | 'high' | 'ultra';
 
 export type LensMode = 'wide' | 'standard' | 'macro';
 
+export type FlashMode = 'off' | 'auto' | 'on-capture' | 'always-on';
+
 export type CameraResolutionPreset = 'auto' | '4k' | '1080p' | '720p';
 
 export interface CameraSettings {
   lensMode: LensMode;
   zoomLevel: number; // 1.0 to 5.0 (for macro/magnifier)
   torchEnabled: boolean;
+  flashMode?: FlashMode;
   highResVideo: boolean;
   resolutionPreset?: CameraResolutionPreset;
   customRearDeviceId?: string;
@@ -161,6 +164,9 @@ export interface CallCameraInfo {
   zoom: number;
   label: string;
   activeDeviceId: string;
+  torchSupported?: boolean;
+  minZoom?: number;
+  maxZoom?: number;
   rearCameras: Array<{ deviceId: string; label: string }>;
 }
 
