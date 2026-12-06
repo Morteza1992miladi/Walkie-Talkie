@@ -30,7 +30,7 @@ export type LanguageCode =
   | 'uk'
   | 'sv';
 
-export type AppTab = 'radio' | 'media' | 'history' | 'language';
+export type AppTab = 'radio' | 'history' | 'language';
 
 export type ThemeMode = 'dark' | 'light' | 'system' | 'schedule';
 

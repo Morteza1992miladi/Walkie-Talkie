@@ -5,7 +5,6 @@ import {
   History,
   Languages,
   Lock,
-  MessageSquare,
   PhoneCall,
   Radio,
   Settings,
@@ -26,7 +25,6 @@ import { TRANSLATIONS } from './i18n/translations';
 import { MOBILE_COPY } from './i18n/mobileCopy';
 import { useIntercom } from './hooks/useIntercom';
 import { RadioTransceiverPanel } from './components/RadioTransceiverPanel';
-import { CameraMediaPanel } from './components/CameraMediaPanel';
 import { ConnectionSecurityPanel } from './components/ConnectionSecurityPanel';
 import { LanguageTabPanel } from './components/LanguageTabPanel';
 import { HistoryTabPanel, formatDuration } from './components/HistoryTabPanel';
@@ -273,7 +271,6 @@ export default function App() {
 
   const navItems: Array<{ id: AppTab; label: string; icon: typeof Radio }> = [
     { id: 'radio', label: t.tabs.radio, icon: Radio },
-    { id: 'media', label: t.tabs.media, icon: MessageSquare },
     { id: 'history', label: mobileCopy.historyTab, icon: History },
     { id: 'language', label: t.tabs.language, icon: Languages },
   ];
@@ -427,13 +424,7 @@ export default function App() {
       <main className="flex-1 w-full max-w-7xl mx-auto px-4 lg:px-8 pt-4 pb-24 lg:pb-8">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Primary Column */}
-          <div
-            className={`${
-              activeTab === 'radio' || activeTab === 'media'
-                ? 'lg:col-span-6'
-                : 'lg:col-span-8 lg:col-start-3'
-            }`}
-          >
+          <div className="lg:col-span-8 lg:col-start-3">
             {activeTab === 'radio' ? (
               <RadioTransceiverPanel
                 t={t}
@@ -516,19 +507,6 @@ export default function App() {
               />
             ) : null}
 
-            {activeTab === 'media' ? (
-              <CameraMediaPanel
-                t={t}
-                mobileCopy={mobileCopy}
-                isConnected={isLinkReady}
-                messages={intercom.messages}
-                uploadProgress={intercom.uploadProgress}
-                onSendText={async (text) => {
-                  await intercom.sendMessage({ kind: 'text', text });
-                }}
-              />
-            ) : null}
-
             {activeTab === 'history' ? (
               <HistoryTabPanel
                 mobileCopy={mobileCopy}
@@ -551,42 +529,12 @@ export default function App() {
               />
             ) : null}
           </div>
-
-          {/* Desktop Companion Column */}
-          {activeTab === 'radio' || activeTab === 'media' ? (
-            <div className="hidden lg:block lg:col-span-6">
-              {activeTab === 'radio' ? (
-                <CameraMediaPanel
-                  t={t}
-                  mobileCopy={mobileCopy}
-                  isConnected={isLinkReady}
-                  messages={intercom.messages}
-                  uploadProgress={intercom.uploadProgress}
-                  onSendText={async (text) => {
-                    await intercom.sendMessage({ kind: 'text', text });
-                  }}
-                />
-              ) : (
-                <HistoryTabPanel
-                  mobileCopy={mobileCopy}
-                  historyEntries={intercom.historyEntries}
-                  trustedContacts={intercom.trustedContacts}
-                  onClearHistory={intercom.clearHistory}
-                  onReconnectTrusted={async (contact) => {
-                    const ok = await intercom.connectTrustedContact(contact);
-                    if (ok) setActiveTab('radio');
-                    return ok;
-                  }}
-                />
-              )}
-            </div>
-          ) : null}
         </div>
       </main>
 
-      {/* Mobile Fixed Bottom 4-Tab Bar */}
+      {/* Mobile Fixed Bottom 3-Tab Bar */}
       <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 pb-safe">
-        <div className="grid grid-cols-4 items-center h-16">
+        <div className="grid grid-cols-3 items-center h-16">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;

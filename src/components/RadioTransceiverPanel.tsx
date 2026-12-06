@@ -12,7 +12,6 @@ import {
   ImagePlus,
   Lock,
   Maximize2,
-  MessageSquare,
   Mic,
   PhoneCall,
   PhoneOff,
@@ -49,6 +48,7 @@ import type {
 import type { TranslationDict } from '../i18n/translations';
 import type { MobileCopy } from '../i18n/mobileCopy';
 import { RadarPanel } from './RadarPanel';
+import { CameraMediaPanel } from './CameraMediaPanel';
 import { formatDuration } from './HistoryTabPanel';
 import {
   compressFileToDataUrl,
@@ -220,7 +220,6 @@ export function RadioTransceiverPanel({
   const [radarExpanded, setRadarExpanded] = useState(mode === 'hotspot');
   const [quickMediaBusy, setQuickMediaBusy] = useState(false);
   const [ringSentId, setRingSentId] = useState<string | null>(null);
-  const [quickTextInput, setQuickTextInput] = useState('');
   const [customStatuses, setCustomStatuses] = useState<string[]>(() => {
     try {
       const saved = localStorage.getItem('wavelink_custom_statuses');
@@ -697,18 +696,6 @@ export function RadioTransceiverPanel({
   const handleDeleteCustomStatus = (label: string) => {
     persistCustomStatuses(customStatuses.filter((item) => item !== label));
   };
-
-  const handleQuickTextSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = quickTextInput.trim();
-    if (!trimmed || !isLinkReady) return;
-    setQuickTextInput('');
-    await onSendText(trimmed);
-  };
-
-  const recentMainFeed = messages
-    .filter((m) => m.kind === 'text' || m.kind === 'status' || m.kind === 'sos')
-    .slice(-3);
 
   const bezelTicks = Array.from({ length: 24 }, (_, idx) => idx * 15);
 
@@ -1380,54 +1367,6 @@ export function RadioTransceiverPanel({
           </div>
         </div>
 
-        {/* Inline Encrypted Text Message Composer Right Next to Phone Call / PTT */}
-        <div className="w-full rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700/70 p-2.5 flex flex-col gap-2">
-          {recentMainFeed.length > 0 ? (
-            <div className="flex flex-col gap-1 max-h-24 overflow-y-auto px-0.5">
-              {recentMainFeed.map((m) => (
-                <div
-                  key={m.id}
-                  className={`text-[11px] px-2 py-1 rounded-lg flex items-baseline justify-between gap-2 ${
-                    m.kind === 'sos'
-                      ? 'bg-red-600 text-white font-bold'
-                      : m.isSelf
-                        ? 'bg-orange-600/15 dark:bg-orange-500/20 text-slate-900 dark:text-slate-100'
-                        : 'bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 border border-slate-200/70 dark:border-slate-700'
-                  }`}
-                >
-                  <span className="truncate">
-                    <strong className="me-1">{m.senderName}:</strong>
-                    {m.text}
-                  </span>
-                </div>
-              ))}
-            </div>
-          ) : null}
-
-          <form onSubmit={(e) => void handleQuickTextSubmit(e)} className="flex items-center gap-1.5">
-            <div className="relative flex-1 flex items-center">
-              <MessageSquare className="w-3.5 h-3.5 text-slate-400 absolute start-2.5 pointer-events-none" />
-              <input
-                type="text"
-                value={quickTextInput}
-                onChange={(e) => setQuickTextInput(e.target.value)}
-                disabled={!isLinkReady}
-                placeholder={t.media.messagePlaceholder}
-                maxLength={500}
-                className="w-full min-h-[38px] ps-8 pe-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-slate-100 disabled:opacity-50 focus:outline-none focus:ring-2 focus:ring-orange-600"
-              />
-            </div>
-            <button
-              type="submit"
-              disabled={!isLinkReady || !quickTextInput.trim()}
-              className="min-h-[38px] px-3 rounded-xl bg-orange-600 hover:bg-orange-700 disabled:opacity-40 text-white text-xs font-bold flex items-center gap-1 shrink-0 whitespace-nowrap"
-            >
-              <Send className="w-3.5 h-3.5" />
-              <span>{t.media.sendText}</span>
-            </button>
-          </form>
-        </div>
-
         {/* Direct Field Media Actions Right on Screen 1: Camera / Gallery Photo / Unlimited Video */}
         <div className="w-full grid grid-cols-3 gap-2">
           <button
@@ -1472,20 +1411,16 @@ export function RadioTransceiverPanel({
           />
         </div>
 
-        {uploadProgress !== null ? (
-          <div className="w-full flex flex-col gap-1">
-            <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-300">
-              <span>{mobileCopy.uploadingMediaProgress}</span>
-              <span className="font-mono font-bold tabular-nums">{uploadProgress}%</span>
-            </div>
-            <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-              <div
-                className="h-full bg-orange-600 transition-all duration-150"
-                style={{ width: `${uploadProgress}%` }}
-              />
-            </div>
-          </div>
-        ) : null}
+        {/* Full Encrypted Text Message Composer + Feed Right Inside Radio Tab */}
+        <CameraMediaPanel
+          embedded
+          t={t}
+          mobileCopy={mobileCopy}
+          isConnected={isLinkReady}
+          messages={messages}
+          uploadProgress={uploadProgress}
+          onSendText={onSendText}
+        />
 
         {micError ? (
           <p className="text-xs text-red-600 dark:text-red-400 text-center max-w-xs">

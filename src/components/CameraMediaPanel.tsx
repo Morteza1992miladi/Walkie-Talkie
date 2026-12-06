@@ -21,6 +21,7 @@ interface CameraMediaPanelProps {
   messages: ChannelMessage[];
   uploadProgress: number | null;
   onSendText: (text: string) => Promise<void>;
+  embedded?: boolean;
 }
 
 export function CameraMediaPanel({
@@ -30,6 +31,7 @@ export function CameraMediaPanel({
   messages,
   uploadProgress,
   onSendText,
+  embedded = false,
 }: CameraMediaPanelProps) {
   const [textInput, setTextInput] = useState('');
   const [lightboxImage, setLightboxImage] = useState<string | null>(null);
@@ -59,24 +61,36 @@ export function CameraMediaPanel({
   };
 
   return (
-    <div className="flex flex-col gap-4">
+    <div className={embedded ? 'w-full flex flex-col gap-2' : 'flex flex-col gap-4'}>
       {/* Text Message Composer + Encrypted Channel Feed */}
-      <section className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 flex flex-col gap-3">
-        <form onSubmit={handleSendText} className="flex items-center gap-2">
+      <section
+        className={
+          embedded
+            ? 'bg-slate-50 dark:bg-slate-800/70 rounded-2xl border border-slate-200 dark:border-slate-700/70 p-2.5 flex flex-col gap-2'
+            : 'bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 flex flex-col gap-3'
+        }
+      >
+        <form onSubmit={handleSendText} className="flex items-center gap-1.5">
           <input
             type="text"
             value={textInput}
             onChange={(e) => setTextInput(e.target.value)}
             placeholder={t.media.messagePlaceholder}
             maxLength={400}
-            className="flex-1 min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
+            className={`flex-1 px-3 rounded-xl border text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600 ${
+              embedded
+                ? 'min-h-[38px] py-1.5 bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-xs'
+                : 'min-h-[44px] py-2 bg-slate-50 dark:bg-slate-800/80 border-slate-200 dark:border-slate-700 text-sm'
+            }`}
           />
           <button
             type="submit"
             disabled={!isConnected || !textInput.trim()}
-            className="min-h-[44px] px-4 py-2 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 disabled:opacity-40 font-semibold text-sm flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+            className={`rounded-xl bg-orange-600 hover:bg-orange-700 text-white disabled:opacity-40 font-bold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+              embedded ? 'min-h-[38px] px-3 py-1.5 text-xs' : 'min-h-[44px] px-4 py-2 text-sm'
+            }`}
           >
-            <Send className="w-4 h-4" />
+            <Send className={embedded ? 'w-3.5 h-3.5' : 'w-4 h-4'} />
             <span>{t.media.sendText}</span>
           </button>
         </form>
@@ -96,9 +110,17 @@ export function CameraMediaPanel({
           </div>
         ) : null}
 
-        <div className="flex flex-col gap-2.5 max-h-[540px] overflow-y-auto pt-1">
+        <div
+          className={`flex flex-col gap-2 overflow-y-auto pt-1 ${
+            embedded ? 'max-h-[270px]' : 'max-h-[540px]'
+          }`}
+        >
           {messages.length === 0 ? (
-            <p className="text-sm text-slate-500 dark:text-slate-400 py-10 text-center">
+            <p
+              className={`text-slate-500 dark:text-slate-400 text-center ${
+                embedded ? 'text-xs py-3' : 'text-sm py-10'
+              }`}
+            >
               {t.media.emptyFeed}
             </p>
           ) : (
