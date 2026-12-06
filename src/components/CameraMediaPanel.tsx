@@ -247,6 +247,7 @@ export function CameraMediaPanel({
                       src={msg.videoDataUrl}
                       controls
                       playsInline
+                      preload="metadata"
                       className="w-full max-h-[260px] rounded-lg bg-black border border-slate-200 dark:border-slate-700 block"
                     />
                     <div className="flex items-center justify-between gap-2">

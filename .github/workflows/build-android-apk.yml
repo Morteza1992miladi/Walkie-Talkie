@@ -972,14 +972,28 @@ jobs:
                     } catch (Exception ignored) {}
                   }
 
-                  if (arr.length() >= 3 && macroId != null && macroId.equals(standardId)) {
+                  if (arr.length() >= 2) {
+                    String dedicatedMacro = null;
                     for (int i = 0; i < arr.length(); i++) {
                       JSONObject obj = arr.getJSONObject(i);
                       String cid = obj.getString("id");
                       int w = obj.getInt("maxWidth");
-                      if (!cid.equals(standardId) && !cid.equals(wideId) && w <= 2560) {
-                        macroId = cid;
+                      double mfd = obj.optDouble("minFocusDistance", 0.0);
+                      if (!cid.equals(standardId) && !cid.equals(wideId) && (mfd >= 8.0 || w <= 2560)) {
+                        dedicatedMacro = cid;
                         break;
+                      }
+                    }
+                    if (dedicatedMacro != null) {
+                      macroId = dedicatedMacro;
+                    } else if (macroId != null && macroId.equals(standardId) && arr.length() >= 3) {
+                      for (int i = 0; i < arr.length(); i++) {
+                        JSONObject obj = arr.getJSONObject(i);
+                        String cid = obj.getString("id");
+                        if (!cid.equals(standardId) && !cid.equals(wideId)) {
+                          macroId = cid;
+                          break;
+                        }
                       }
                     }
                   }
@@ -1007,6 +1021,11 @@ jobs:
 
               @JavascriptInterface
               public boolean setTorch(boolean enabled) {
+                return setTorchStrength(enabled ? 100 : 0);
+              }
+
+              @JavascriptInterface
+              public boolean setTorchStrength(int percent) {
                 try {
                   CameraManager cm = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
                   if (cm == null) return false;
@@ -1015,7 +1034,19 @@ jobs:
                     Integer facing = cc.get(CameraCharacteristics.LENS_FACING);
                     Boolean hasFlash = cc.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
                     if (facing != null && facing == CameraCharacteristics.LENS_FACING_BACK && hasFlash != null && hasFlash) {
-                      cm.setTorchMode(id, enabled);
+                      if (percent <= 0) {
+                        cm.setTorchMode(id, false);
+                        return true;
+                      }
+                      if (Build.VERSION.SDK_INT >= 33) {
+                        Integer maxLevel = cc.get(CameraCharacteristics.FLASH_INFO_STRENGTH_MAXIMUM_LEVEL);
+                        if (maxLevel != null && maxLevel > 1) {
+                          int clamped = Math.max(1, Math.min(maxLevel, (int) Math.round((Math.max(5, Math.min(100, percent)) / 100.0) * maxLevel)));
+                          cm.turnOnTorchWithStrengthLevel(id, clamped);
+                          return true;
+                        }
+                      }
+                      cm.setTorchMode(id, true);
                       return true;
                     }
                   }

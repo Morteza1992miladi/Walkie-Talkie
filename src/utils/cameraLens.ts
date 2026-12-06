@@ -47,12 +47,17 @@ export interface AcquiredCameraResult {
 const probeCache = new Map<string, CameraHardwareProfile>();
 let brightnessCanvas: HTMLCanvasElement | null = null;
 
+let standaloneTorchStream: MediaStream | null = null;
+let standaloneTorchTrack: MediaStreamTrack | null = null;
+let standaloneTorchOpening: Promise<MediaStreamTrack | null> | null = null;
+
 function getNativeCameraBridge() {
   return (
     window as unknown as {
       WaveLinkNative?: {
         getCameraLensMap?: () => string;
         setTorch?: (enabled: boolean) => boolean;
+        setTorchStrength?: (percent: number) => boolean;
       };
     }
   ).WaveLinkNative;
@@ -213,7 +218,11 @@ export async function resolveRearDeviceId(
           );
           if (dedicatedMacro) return { targetDeviceId: dedicatedMacro.deviceId, rearCameras };
           const manualCam = profiles.find(
-            (p) => p.supportsManualFocus && p.minFocusDistance <= 0.15 && (!preferTorch || p.supportsTorch),
+            (p) =>
+              p.supportsManualFocus &&
+              p.minFocusDistance > 0.01 &&
+              p.minFocusDistance <= 0.25 &&
+              (!preferTorch || p.supportsTorch),
           );
           if (manualCam) return { targetDeviceId: manualCam.deviceId, rearCameras };
           if (!preferTorch && profiles.length >= 3) {
@@ -250,7 +259,21 @@ export function getDesiredResolution(
 export async function setTrackTorch(
   track: MediaStreamTrack | undefined | null,
   enabled: boolean,
+  brightnessPercent = 100,
 ): Promise<boolean> {
+  try {
+    const native = getNativeCameraBridge();
+    if (native?.setTorchStrength) {
+      const ok = Boolean(native.setTorchStrength(enabled ? Math.max(5, Math.min(100, Math.round(brightnessPercent))) : 0));
+      if (ok) return true;
+    } else if (native?.setTorch && !track) {
+      const ok = Boolean(native.setTorch(enabled));
+      if (ok) return true;
+    }
+  } catch {
+    // fall through to WebRTC track torch
+  }
+
   if (track && track.readyState === 'live') {
     const caps = (track.getCapabilities?.() ?? {}) as Record<string, unknown>;
     if (caps.torch) {
@@ -278,6 +301,104 @@ export async function setTrackTorch(
     // ignore
   }
   return false;
+}
+
+async function ensureStandaloneTorchTrack(): Promise<MediaStreamTrack | null> {
+  if (standaloneTorchTrack && standaloneTorchTrack.readyState === 'live') {
+    return standaloneTorchTrack;
+  }
+  if (standaloneTorchOpening) {
+    return standaloneTorchOpening;
+  }
+  standaloneTorchOpening = (async () => {
+    try {
+      const { targetDeviceId } = await resolveRearDeviceId('standard', undefined, true);
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: targetDeviceId
+          ? { deviceId: { exact: targetDeviceId }, width: { ideal: 640 }, height: { ideal: 480 } }
+          : { facingMode: { ideal: 'environment' }, width: { ideal: 640 }, height: { ideal: 480 } },
+        audio: false,
+      });
+      const track = stream.getVideoTracks()[0] ?? null;
+      if (!track) {
+        for (const t of stream.getTracks()) t.stop();
+        return null;
+      }
+      standaloneTorchStream = stream;
+      standaloneTorchTrack = track;
+      return track;
+    } catch {
+      return null;
+    } finally {
+      standaloneTorchOpening = null;
+    }
+  })();
+  return standaloneTorchOpening;
+}
+
+export async function setStandaloneHardwareTorch(
+  enabled: boolean,
+  brightnessPercent = 100,
+  externalActiveTrack?: MediaStreamTrack | null,
+): Promise<boolean> {
+  const native = getNativeCameraBridge();
+  if (native?.setTorchStrength) {
+    try {
+      const ok = Boolean(
+        native.setTorchStrength(enabled ? Math.max(5, Math.min(100, Math.round(brightnessPercent))) : 0),
+      );
+      if (ok) return true;
+    } catch {
+      // fall through
+    }
+  }
+  if (native?.setTorch) {
+    try {
+      if (native.setTorch(enabled)) return true;
+    } catch {
+      // fall through
+    }
+  }
+
+  if (externalActiveTrack && externalActiveTrack.readyState === 'live') {
+    const ok = await setTrackTorch(externalActiveTrack, enabled, brightnessPercent);
+    if (ok) return true;
+  }
+
+  if (!enabled) {
+    if (standaloneTorchTrack && standaloneTorchTrack.readyState === 'live') {
+      await setTrackTorch(standaloneTorchTrack, false, 0);
+      return true;
+    }
+    return false;
+  }
+
+  const track = await ensureStandaloneTorchTrack();
+  if (!track) return false;
+  return setTrackTorch(track, true, brightnessPercent);
+}
+
+export async function releaseStandaloneTorch(): Promise<void> {
+  try {
+    const native = getNativeCameraBridge();
+    if (native?.setTorchStrength) {
+      native.setTorchStrength(0);
+    } else if (native?.setTorch) {
+      native.setTorch(false);
+    }
+  } catch {
+    // ignore
+  }
+  if (standaloneTorchTrack && standaloneTorchTrack.readyState === 'live') {
+    await setTrackTorch(standaloneTorchTrack, false, 0);
+  }
+  if (standaloneTorchStream) {
+    for (const t of standaloneTorchStream.getTracks()) {
+      t.stop();
+    }
+  }
+  standaloneTorchStream = null;
+  standaloneTorchTrack = null;
 }
 
 export function estimateVideoBrightness(video: HTMLVideoElement | null | undefined): number {
@@ -342,7 +463,7 @@ export async function applyLiveLensConstraints(
         ? minZoom
         : 1.0
       : options.lensMode === 'macro'
-        ? Math.max(2.2, options.zoomLevel)
+        ? Math.max(3.5, options.zoomLevel)
         : options.zoomLevel;
 
   const clampedZoom = Math.max(minZoom, Math.min(maxZoom, requestedZoom));
@@ -382,26 +503,56 @@ export async function applyLiveLensConstraints(
     }
   }
 
-  // Step 3: Apply manual closest focus for Macro independently
+  // Step 3: Apply genuine close-focus for Macro (never send focusDistance=0 which means infinity on many Android HALs)
   if (Array.isArray(caps.focusMode)) {
-    if (options.lensMode === 'macro' && caps.focusMode.includes('manual')) {
-      const fdCaps = caps.focusDistance as { min?: number } | undefined;
-      try {
-        await track.applyConstraints({
-          advanced: [
-            {
-              focusMode: 'manual',
-              ...(typeof fdCaps?.min === 'number' ? { focusDistance: fdCaps.min } : {}),
-            } as MediaTrackConstraintSet,
-          ],
-        });
-      } catch {
+    if (options.lensMode === 'macro') {
+      const fdCaps = caps.focusDistance as { min?: number; max?: number; step?: number } | undefined;
+      const safeCloseDist =
+        typeof fdCaps?.min === 'number'
+          ? fdCaps.min >= 0.015
+            ? fdCaps.min
+            : typeof fdCaps.max === 'number' && fdCaps.max > 0.02
+              ? Math.min(fdCaps.max, Math.max(0.05, fdCaps.step ?? 0.05))
+              : undefined
+          : undefined;
+
+      let macroApplied = false;
+      if (caps.focusMode.includes('manual') && safeCloseDist !== undefined) {
         try {
           await track.applyConstraints({
-            advanced: [{ focusMode: 'manual' } as MediaTrackConstraintSet],
+            advanced: [
+              {
+                focusMode: 'manual',
+                focusDistance: safeCloseDist,
+              } as MediaTrackConstraintSet,
+            ],
+          });
+          macroApplied = true;
+        } catch {
+          // fallback to single-shot center POI autofocus below
+        }
+      }
+      if (!macroApplied) {
+        const afMode = caps.focusMode.includes('single-shot')
+          ? 'single-shot'
+          : caps.focusMode.includes('continuous')
+            ? 'continuous'
+            : undefined;
+        try {
+          await track.applyConstraints({
+            advanced: [
+              {
+                ...(afMode ? { focusMode: afMode } : {}),
+                pointsOfInterest: [{ x: 0.5, y: 0.5 }],
+              } as MediaTrackConstraintSet,
+            ],
           });
         } catch {
-          // ignore unsupported focus
+          if (afMode) {
+            await track
+              .applyConstraints({ advanced: [{ focusMode: afMode } as MediaTrackConstraintSet] })
+              .catch(() => {});
+          }
         }
       }
     } else if (caps.focusMode.includes('continuous')) {
@@ -434,6 +585,112 @@ export async function applyLiveLensConstraints(
     actualWidth: finalSettings.width || targetW,
     actualHeight: finalSettings.height || targetH,
   };
+}
+
+/**
+ * Tap-to-focus at normalized viewport coordinates (0..1, 0..1), with fallback AF re-trigger
+ * on WebView/mobile drivers that lack pointsOfInterest support.
+ */
+export async function focusCameraAtPoint(
+  track: MediaStreamTrack | undefined | null,
+  normX: number,
+  normY: number,
+  lensMode: LensMode = 'standard',
+): Promise<{ supported: boolean; locked: boolean }> {
+  if (!track || track.readyState !== 'live') {
+    return { supported: false, locked: false };
+  }
+  const x = Math.max(0.05, Math.min(0.95, normX));
+  const y = Math.max(0.05, Math.min(0.95, normY));
+  const caps = (track.getCapabilities?.() ?? {}) as Record<string, unknown>;
+  const focusModes = Array.isArray(caps.focusMode) ? (caps.focusMode as string[]) : [];
+  const hasPoi = Boolean(caps.pointsOfInterest);
+
+  // 1. Try hardware Point-of-Interest AF (+ exposure metering at tapped point)
+  if (hasPoi || focusModes.length > 0) {
+    const targetMode = focusModes.includes('single-shot')
+      ? 'single-shot'
+      : focusModes.includes('continuous')
+        ? 'continuous'
+        : undefined;
+    try {
+      await track.applyConstraints({
+        advanced: [
+          {
+            ...(hasPoi ? { pointsOfInterest: [{ x, y }] } : {}),
+            ...(targetMode ? { focusMode: targetMode } : {}),
+          } as MediaTrackConstraintSet,
+        ],
+      });
+      return { supported: true, locked: true };
+    } catch {
+      if (hasPoi) {
+        try {
+          await track.applyConstraints({
+            pointsOfInterest: [{ x, y }],
+          } as MediaTrackConstraints);
+          return { supported: true, locked: true };
+        } catch {
+          // fall through to AF re-trigger
+        }
+      }
+    }
+  }
+
+  // 2. Hardware AF re-trigger cycle (nudge continuous <-> single-shot / macro near-focus)
+  if (focusModes.includes('manual') && lensMode === 'macro') {
+    const fdCaps = caps.focusDistance as { min?: number; max?: number; step?: number } | undefined;
+    const nearDist =
+      typeof fdCaps?.min === 'number' && fdCaps.min >= 0.015
+        ? fdCaps.min
+        : typeof fdCaps?.max === 'number' && fdCaps.max > 0.02
+          ? Math.min(fdCaps.max, 0.06)
+          : undefined;
+    try {
+      if (focusModes.includes('continuous')) {
+        await track.applyConstraints({
+          advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet],
+        });
+        await new Promise((r) => setTimeout(r, 140));
+      }
+      await track.applyConstraints({
+        advanced: [
+          {
+            focusMode: 'manual',
+            ...(nearDist !== undefined ? { focusDistance: nearDist } : {}),
+          } as MediaTrackConstraintSet,
+        ],
+      });
+      return { supported: true, locked: true };
+    } catch {
+      // fall through
+    }
+  }
+
+  if (focusModes.includes('single-shot') || focusModes.includes('continuous')) {
+    try {
+      if (focusModes.includes('single-shot')) {
+        await track.applyConstraints({
+          advanced: [{ focusMode: 'single-shot' } as MediaTrackConstraintSet],
+        });
+        return { supported: true, locked: true };
+      }
+      if (focusModes.includes('manual') && focusModes.includes('continuous')) {
+        await track.applyConstraints({
+          advanced: [{ focusMode: 'manual' } as MediaTrackConstraintSet],
+        });
+        await new Promise((r) => setTimeout(r, 90));
+        await track.applyConstraints({
+          advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet],
+        });
+        return { supported: true, locked: true };
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return { supported: false, locked: true };
 }
 
 export async function acquireHardwareLensStream(options: {

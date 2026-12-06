@@ -102,6 +102,21 @@ export interface MobileCopy {
   hotspotLanPinLabel: string;
   hotspotConnectLanBtn: string;
   hotspotLanReadyStatus: string;
+  // Flashlight Dark-Signaling Deck
+  torchPanelTitle: string;
+  torchOnBtn: string;
+  torchOffBtn: string;
+  torchBrightnessLabel: string;
+  torchManualSignalBtn: string;
+  torchPatternSteady: string;
+  torchPatternSlow: string;
+  torchPatternContinuous: string;
+  torchPatternDouble: string;
+  torchPatternTriple: string;
+  torchPatternSos: string;
+  torchUnsupportedHint: string;
+  tapToFocusHint: string;
+  focusCenterBtn: string;
 }
 
 const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 'de', MobileCopy> = {
@@ -201,6 +216,20 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     hotspotLanPinLabel: 'پین محلی وای‌فای',
     hotspotConnectLanBtn: 'اتصال محلی روی وای‌فای',
     hotspotLanReadyStatus: 'آماده روی شبکه وای‌فای / هات‌اسپات محلی',
+    torchPanelTitle: 'چراغ‌قوه علامت‌دهی در تاریکی',
+    torchOnBtn: 'روشن کردن',
+    torchOffBtn: 'خاموش کردن',
+    torchBrightnessLabel: 'میزان روشنایی',
+    torchManualSignalBtn: 'علامت دستی (نگه‌داشتنی)',
+    torchPatternSteady: 'روشن ثابت',
+    torchPatternSlow: 'چشمک با فاصله',
+    torchPatternContinuous: 'چشمک ممتد',
+    torchPatternDouble: '۲ چشمک + مکث',
+    torchPatternTriple: '۳ چشمک + مکث',
+    torchPatternSos: 'کد اضطراری SOS',
+    torchUnsupportedHint: 'برای فعال شدن فلش، دسترسی دوربین را بدهید یا روی گوشی با فلاش پشت اجرا کنید.',
+    tapToFocusHint: 'برای تمرکز (فوکوس) وسط صفحه یا روی سوژه بزنید',
+    focusCenterBtn: 'تمرکز وسط',
   },
   en: {
     installBtn: 'Install Mobile App',
@@ -298,6 +327,20 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     hotspotLanPinLabel: 'Local Wi-Fi PIN',
     hotspotConnectLanBtn: 'Connect on Local Wi-Fi',
     hotspotLanReadyStatus: 'Ready for direct Wi-Fi / Hotspot LAN traffic',
+    torchPanelTitle: 'Night Torch Signaling',
+    torchOnBtn: 'Turn On',
+    torchOffBtn: 'Turn Off',
+    torchBrightnessLabel: 'Beam Brightness',
+    torchManualSignalBtn: 'Hold Flash Key',
+    torchPatternSteady: 'Steady Light',
+    torchPatternSlow: 'Spaced Blink',
+    torchPatternContinuous: 'Fast Strobe',
+    torchPatternDouble: '2 Blinks + Pause',
+    torchPatternTriple: '3 Blinks + Pause',
+    torchPatternSos: 'SOS Morse',
+    torchUnsupportedHint: 'Allow camera permission or run on a device with a rear LED flash.',
+    tapToFocusHint: 'Tap center or anywhere on screen to focus',
+    focusCenterBtn: 'Center Focus',
   },
   ar: {
     installBtn: 'تثبيت التطبيق على الجوال',
@@ -395,6 +438,20 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     hotspotLanPinLabel: 'رمز PIN المحلي',
     hotspotConnectLanBtn: 'اتصال محلي بالواي فاي',
     hotspotLanReadyStatus: 'جاهز على شبكة الواي فاي المحلية',
+    torchPanelTitle: 'إشارات الكشاف في الظلام',
+    torchOnBtn: 'تشغيل الكشاف',
+    torchOffBtn: 'إطفاء الكشاف',
+    torchBrightnessLabel: 'شدة الإضاءة',
+    torchManualSignalBtn: 'إشارة يدوية (اضغط مطولاً)',
+    torchPatternSteady: 'إضاءة ثابتة',
+    torchPatternSlow: 'وميض متباعد',
+    torchPatternContinuous: 'وميض مستمر',
+    torchPatternDouble: 'ومضتان + توقف',
+    torchPatternTriple: '٣ ومضات + توقف',
+    torchPatternSos: 'إشارة SOS',
+    torchUnsupportedHint: 'اسمح بإذن الكاميرا أو استخدم جهازاً مزوداً بفلاش خلفي.',
+    tapToFocusHint: 'المس الشاشة أو الوسط للتركيز',
+    focusCenterBtn: 'تركيز الوسط',
   },
   tr: {
     installBtn: 'Mobil Uygulamayı Yükle',
@@ -492,6 +549,20 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     hotspotLanPinLabel: 'Yerel Wi-Fi PIN',
     hotspotConnectLanBtn: 'Yerel Wi-Fi ile Bağlan',
     hotspotLanReadyStatus: 'Doğrudan Wi-Fi / Hotspot bağlantısı hazır',
+    torchPanelTitle: 'Gece Fener İşaret Sistemi',
+    torchOnBtn: 'Feneri Aç',
+    torchOffBtn: 'Kapat',
+    torchBrightnessLabel: 'Işık Gücü',
+    torchManualSignalBtn: 'Bas-Tut İşaret',
+    torchPatternSteady: 'Sabit Işık',
+    torchPatternSlow: 'Aralıklı Yanıp Sön',
+    torchPatternContinuous: 'Sürekli Çakar',
+    torchPatternDouble: '2 Çakar + Dur',
+    torchPatternTriple: '3 Çakar + Dur',
+    torchPatternSos: 'SOS Kodu',
+    torchUnsupportedHint: 'Kamera izni verin veya arka flaşlı bir telefonda kullanın.',
+    tapToFocusHint: 'Odaklamak için ekrana veya ortaya dokunun',
+    focusCenterBtn: 'Merkeze Odakla',
   },
   ru: {
     installBtn: 'Установить на телефон',
@@ -589,6 +660,20 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     hotspotLanPinLabel: 'Локальный PIN Wi-Fi',
     hotspotConnectLanBtn: 'Подключиться по Wi-Fi',
     hotspotLanReadyStatus: 'Готово к локальной передаче по Wi-Fi',
+    torchPanelTitle: 'Сигнальный фонарик для темноты',
+    torchOnBtn: 'Включить свет',
+    torchOffBtn: 'Выключить',
+    torchBrightnessLabel: 'Яркость луча',
+    torchManualSignalBtn: 'Ручной сигнал (удерж.)',
+    torchPatternSteady: 'Постоянный',
+    torchPatternSlow: 'С паузой',
+    torchPatternContinuous: 'Частые вспышки',
+    torchPatternDouble: '2 вспышки + пауза',
+    torchPatternTriple: '3 вспышки + пауза',
+    torchPatternSos: 'Сигнал SOS',
+    torchUnsupportedHint: 'Разрешите доступ к камере или используйте телефон со вспышкой.',
+    tapToFocusHint: 'Нажмите на центр или экран для фокусировки',
+    focusCenterBtn: 'Фокус в центр',
   },
   es: {
     installBtn: 'Instalar en el Móvil',
@@ -686,6 +771,20 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     hotspotLanPinLabel: 'PIN Wi-Fi Local',
     hotspotConnectLanBtn: 'Conectar en Wi-Fi Local',
     hotspotLanReadyStatus: 'Listo para enlace directo por Wi-Fi',
+    torchPanelTitle: 'Señalización Nocturna con Linterna',
+    torchOnBtn: 'Encender',
+    torchOffBtn: 'Apagar',
+    torchBrightnessLabel: 'Brillo',
+    torchManualSignalBtn: 'Pulso Manual',
+    torchPatternSteady: 'Luz Fija',
+    torchPatternSlow: 'Destello Lento',
+    torchPatternContinuous: 'Estrobo Continuo',
+    torchPatternDouble: '2 Destellos + Pausa',
+    torchPatternTriple: '3 Destellos + Pausa',
+    torchPatternSos: 'Señal SOS',
+    torchUnsupportedHint: 'Permite acceso a cámara o usa un móvil con flash trasero.',
+    tapToFocusHint: 'Toca la pantalla o el centro para enfocar',
+    focusCenterBtn: 'Enfocar Centro',
   },
   fr: {
     installBtn: 'Installer sur Mobile',
@@ -783,6 +882,20 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     hotspotLanPinLabel: 'PIN Wi-Fi Local',
     hotspotConnectLanBtn: 'Connecter en Wi-Fi Local',
     hotspotLanReadyStatus: 'Prêt pour liaison directe Wi-Fi / Hotspot',
+    torchPanelTitle: 'Signalisation Torche Nocturne',
+    torchOnBtn: 'Allumer',
+    torchOffBtn: 'Éteindre',
+    torchBrightnessLabel: 'Luminosité',
+    torchManualSignalBtn: 'Signal Manuel',
+    torchPatternSteady: 'Fixe',
+    torchPatternSlow: 'Clignotement Lent',
+    torchPatternContinuous: 'Stroboscope',
+    torchPatternDouble: '2 Flashs + Pause',
+    torchPatternTriple: '3 Flashs + Pause',
+    torchPatternSos: 'Signal SOS',
+    torchUnsupportedHint: 'Autorisez la caméra ou utilisez un appareil avec flash arrière.',
+    tapToFocusHint: 'Touchez l’écran ou le centre pour faire le point',
+    focusCenterBtn: 'Focus Centre',
   },
   de: {
     installBtn: 'Mobil-App Installieren',
@@ -880,6 +993,20 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     hotspotLanPinLabel: 'Lokale WLAN-PIN',
     hotspotConnectLanBtn: 'Über Lokales WLAN Verbinden',
     hotspotLanReadyStatus: 'Bereit für direkte WLAN / Hotspot-Verbindung',
+    torchPanelTitle: 'Nacht-Lichtsignalgeber (Taschenlampe)',
+    torchOnBtn: 'Einschalten',
+    torchOffBtn: 'Ausschalten',
+    torchBrightnessLabel: 'Helligkeit',
+    torchManualSignalBtn: 'Manuelles Signal',
+    torchPatternSteady: 'Dauerlicht',
+    torchPatternSlow: 'Langsames Blinken',
+    torchPatternContinuous: 'Dauerblitz',
+    torchPatternDouble: '2 Blitze + Pause',
+    torchPatternTriple: '3 Blitze + Pause',
+    torchPatternSos: 'SOS-Morsecode',
+    torchUnsupportedHint: 'Kamerazugriff erlauben oder Gerät mit Rückblitz nutzen.',
+    tapToFocusHint: 'Zum Fokussieren auf die Mitte oder den Bildschirm tippen',
+    focusCenterBtn: 'Mitte fokussieren',
   },
 };
 

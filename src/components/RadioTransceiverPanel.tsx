@@ -5,6 +5,7 @@ import {
   Camera,
   CheckCircle2,
   Clock,
+  Crosshair,
   Eye,
   EyeOff,
   Film,
@@ -17,6 +18,7 @@ import {
   PhoneCall,
   PhoneOff,
   Plus,
+  Power,
   Radar,
   Radio,
   RefreshCw,
@@ -24,6 +26,7 @@ import {
   Settings,
   ShieldCheck,
   Square,
+  Sun,
   User,
   Users,
   Video,
@@ -46,6 +49,7 @@ import type {
   LensMode,
   PeerInfo,
   RadarPeer,
+  TorchPattern,
   TransportMode,
   TrustedContact,
 } from '../types/intercom';
@@ -62,10 +66,61 @@ import {
   acquireHardwareLensStream,
   applyLiveLensConstraints,
   estimateVideoBrightness,
+  focusCameraAtPoint,
   getDesiredResolution,
+  releaseStandaloneTorch,
+  setStandaloneHardwareTorch,
   setTrackTorch,
 } from '../utils/cameraLens';
 import { resolveApiUrl } from '../utils/serverUrl';
+
+const TORCH_PATTERN_STEPS: Record<
+  Exclude<TorchPattern, 'steady'>,
+  Array<{ on: boolean; ms: number }>
+> = {
+  'slow-blink': [
+    { on: true, ms: 700 },
+    { on: false, ms: 1100 },
+  ],
+  'continuous-blink': [
+    { on: true, ms: 200 },
+    { on: false, ms: 200 },
+  ],
+  'double-pause': [
+    { on: true, ms: 180 },
+    { on: false, ms: 160 },
+    { on: true, ms: 180 },
+    { on: false, ms: 1050 },
+  ],
+  'triple-pause': [
+    { on: true, ms: 160 },
+    { on: false, ms: 140 },
+    { on: true, ms: 160 },
+    { on: false, ms: 140 },
+    { on: true, ms: 160 },
+    { on: false, ms: 1150 },
+  ],
+  sos: [
+    { on: true, ms: 160 },
+    { on: false, ms: 140 },
+    { on: true, ms: 160 },
+    { on: false, ms: 140 },
+    { on: true, ms: 160 },
+    { on: false, ms: 360 },
+    { on: true, ms: 460 },
+    { on: false, ms: 160 },
+    { on: true, ms: 460 },
+    { on: false, ms: 160 },
+    { on: true, ms: 460 },
+    { on: false, ms: 360 },
+    { on: true, ms: 160 },
+    { on: false, ms: 140 },
+    { on: true, ms: 160 },
+    { on: false, ms: 140 },
+    { on: true, ms: 160 },
+    { on: false, ms: 1200 },
+  ],
+};
 
 interface RadioTransceiverPanelProps {
   t: TranslationDict;
@@ -235,6 +290,12 @@ export function RadioTransceiverPanel({
   );
   const [lanIpHint, setLanIpHint] = useState<string | null>(null);
   const [lanPeerCount, setLanPeerCount] = useState<number>(0);
+  const [torchActive, setTorchActive] = useState(false);
+  const [torchManualHold, setTorchManualHold] = useState(false);
+  const [torchBeamLit, setTorchBeamLit] = useState(false);
+  const [torchBrightness, setTorchBrightness] = useState(100);
+  const [torchPattern, setTorchPattern] = useState<TorchPattern>('steady');
+  const [torchError, setTorchError] = useState<string | null>(null);
   const [quickMediaBusy, setQuickMediaBusy] = useState(false);
   const [mediaSendError, setMediaSendError] = useState<string | null>(null);
   const [ringSentId, setRingSentId] = useState<string | null>(null);
@@ -275,6 +336,18 @@ export function RadioTransceiverPanel({
   const [rearCameras, setRearCameras] = useState<MediaDeviceInfo[]>([]);
   const [activeDeviceId, setActiveDeviceId] = useState('');
   const [flashTriggering, setFlashTriggering] = useState(false);
+  const [focusReticle, setFocusReticle] = useState<{
+    xPct: number;
+    yPct: number;
+    key: number;
+    locked: boolean;
+  } | null>(null);
+  const [callFocusReticle, setCallFocusReticle] = useState<{
+    xPct: number;
+    yPct: number;
+    key: number;
+    locked: boolean;
+  } | null>(null);
 
   const quickPhotoInputRef = useRef<HTMLInputElement | null>(null);
   const quickVideoInputRef = useRef<HTMLInputElement | null>(null);
@@ -283,6 +356,12 @@ export function RadioTransceiverPanel({
   const camRecorderRef = useRef<MediaRecorder | null>(null);
   const camRecordTimerRef = useRef<number | null>(null);
   const capturedVideoUrlRef = useRef<string | null>(null);
+  const camCropRafRef = useRef<number | null>(null);
+  const camCropStreamRef = useRef<MediaStream | null>(null);
+  const camCropVideoRef = useRef<HTMLVideoElement | null>(null);
+  const liveDigitalCropZoomRef = useRef<number>(1);
+  const focusTimerRef = useRef<number | null>(null);
+  const callFocusTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (channelCode) setInputChannel(channelCode);
@@ -347,6 +426,104 @@ export function RadioTransceiverPanel({
     };
   }, [checkInternetConnectivity]);
 
+  // Flashlight Dark-Signaling & Pattern Sequencer
+  const torchActiveTrackRef = useRef<MediaStreamTrack | null>(null);
+  torchActiveTrackRef.current =
+    (cameraModalOpen && cameraFacing === 'environment'
+      ? camStreamRef.current?.getVideoTracks()[0]
+      : null) ??
+    (isVideoCallActive && callFacingMode === 'environment'
+      ? localVideoStream?.getVideoTracks()[0]
+      : null) ??
+    null;
+
+  useEffect(() => {
+    let cancelled = false;
+    let timerId: number | null = null;
+    const activeTrack = torchActiveTrackRef.current;
+
+    if (torchManualHold) {
+      setTorchError(null);
+      setTorchBeamLit(true);
+      void setStandaloneHardwareTorch(true, torchBrightness, activeTrack).then((ok) => {
+        if (!ok && !cancelled) {
+          setTorchBeamLit(false);
+          setTorchError(mobileCopy.torchUnsupportedHint);
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (!torchActive) {
+      setTorchBeamLit(false);
+      if (activeTrack) {
+        void setStandaloneHardwareTorch(false, 0, activeTrack);
+      } else {
+        void releaseStandaloneTorch();
+      }
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    setTorchError(null);
+    if (torchPattern === 'steady') {
+      setTorchBeamLit(true);
+      void setStandaloneHardwareTorch(true, torchBrightness, activeTrack).then((ok) => {
+        if (!ok && !cancelled) {
+          setTorchActive(false);
+          setTorchBeamLit(false);
+          setTorchError(mobileCopy.torchUnsupportedHint);
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const steps = TORCH_PATTERN_STEPS[torchPattern];
+    let stepIndex = 0;
+
+    const runStep = async () => {
+      if (cancelled) return;
+      const step = steps[stepIndex];
+      setTorchBeamLit(step.on);
+      const ok = await setStandaloneHardwareTorch(step.on, torchBrightness, torchActiveTrackRef.current);
+      if (cancelled) return;
+      if (step.on && !ok) {
+        setTorchActive(false);
+        setTorchBeamLit(false);
+        setTorchError(mobileCopy.torchUnsupportedHint);
+        return;
+      }
+      stepIndex = (stepIndex + 1) % steps.length;
+      timerId = window.setTimeout(() => {
+        void runStep();
+      }, step.ms);
+    };
+
+    void runStep();
+
+    return () => {
+      cancelled = true;
+      if (timerId !== null) clearTimeout(timerId);
+    };
+  }, [
+    mobileCopy.torchUnsupportedHint,
+    torchActive,
+    torchBrightness,
+    torchManualHold,
+    torchPattern,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      void releaseStandaloneTorch();
+    };
+  }, []);
+
   // Distinct mode switching: Internet mode focuses on Cloud Room; Hotspot mode opens Wi-Fi / Radar Deck
   useEffect(() => {
     if (mode === 'hotspot') {
@@ -360,13 +537,19 @@ export function RadioTransceiverPanel({
 
   const effectiveZoom = useMemo(() => {
     if (cameraSettings.lensMode === 'macro') {
-      return Math.max(2.2, cameraSettings.zoomLevel);
+      return Math.max(3.5, cameraSettings.zoomLevel);
     }
     if (cameraSettings.lensMode === 'wide') {
       return camZoomRange.min < 0.99 ? camZoomRange.min : 1.0;
     }
     return cameraSettings.zoomLevel;
   }, [camZoomRange.min, cameraSettings.lensMode, cameraSettings.zoomLevel]);
+
+  useEffect(() => {
+    const appliedHw = Math.max(1, camZoomRange.applied || 1);
+    liveDigitalCropZoomRef.current =
+      cameraSettings.lensMode === 'wide' ? 1 : Math.max(1, effectiveZoom / appliedHw);
+  }, [camZoomRange.applied, cameraSettings.lensMode, effectiveZoom]);
 
   const activeFlashMode: FlashMode =
     cameraSettings.flashMode ?? (cameraSettings.torchEnabled ? 'always-on' : 'off');
@@ -390,8 +573,26 @@ export function RadioTransceiverPanel({
     }
   };
 
+  const stopCropPipeline = useCallback(() => {
+    if (camCropRafRef.current !== null) {
+      cancelAnimationFrame(camCropRafRef.current);
+      camCropRafRef.current = null;
+    }
+    if (camCropStreamRef.current) {
+      for (const tr of camCropStreamRef.current.getTracks()) {
+        tr.stop();
+      }
+      camCropStreamRef.current = null;
+    }
+    if (camCropVideoRef.current) {
+      camCropVideoRef.current.srcObject = null;
+      camCropVideoRef.current = null;
+    }
+  }, []);
+
   const stopCameraTracks = useCallback(() => {
     stopRecordingTimer();
+    stopCropPipeline();
     if (camRecorderRef.current && camRecorderRef.current.state !== 'inactive') {
       try {
         camRecorderRef.current.stop();
@@ -416,7 +617,7 @@ export function RadioTransceiverPanel({
     setCamResolutionInfo(null);
     setCamActiveLabel('');
     setCameraStreamActive(false);
-  }, []);
+  }, [stopCropPipeline]);
 
   const closeCameraModal = useCallback(() => {
     stopCameraTracks();
@@ -556,6 +757,9 @@ export function RadioTransceiverPanel({
   useEffect(() => {
     return () => {
       stopRecordingTimer();
+      stopCropPipeline();
+      if (focusTimerRef.current !== null) clearTimeout(focusTimerRef.current);
+      if (callFocusTimerRef.current !== null) clearTimeout(callFocusTimerRef.current);
       revokeVideoPreview();
       if (camStreamRef.current) {
         const vt = camStreamRef.current.getVideoTracks()[0];
@@ -563,7 +767,7 @@ export function RadioTransceiverPanel({
         for (const track of camStreamRef.current.getTracks()) track.stop();
       }
     };
-  }, [revokeVideoPreview]);
+  }, [revokeVideoPreview, stopCropPipeline]);
 
   const handleSelectFlashMode = (nextMode: FlashMode) => {
     onUpdateCameraSettings({
@@ -573,7 +777,7 @@ export function RadioTransceiverPanel({
   };
 
   const handleSelectLensMode = (nextLens: LensMode) => {
-    const nextZoom = nextLens === 'macro' ? Math.max(2.2, cameraSettings.zoomLevel) : 1.0;
+    const nextZoom = nextLens === 'macro' ? Math.max(3.5, cameraSettings.zoomLevel) : 1.0;
     onUpdateCameraSettings({ lensMode: nextLens, zoomLevel: nextZoom, customRearDeviceId: undefined });
     // Always switch to Rear Main Cameras whenever Wide or Macro is selected (they live on the rear array)
     if (nextLens !== 'standard' && callFacingMode !== 'environment') {
@@ -705,6 +909,53 @@ export function RadioTransceiverPanel({
         void camVideoRef.current.play().catch(() => {});
       }
 
+      const initialDigitalCrop =
+        cameraSettings.lensMode === 'wide' ? 1 : Math.max(1, effectiveZoom / Math.max(1, res.appliedZoom || 1));
+      liveDigitalCropZoomRef.current = initialDigitalCrop;
+
+      let recordStream: MediaStream = res.stream;
+      if (cameraSettings.lensMode === 'macro' || initialDigitalCrop > 1.15) {
+        try {
+          const srcVideo = document.createElement('video');
+          srcVideo.muted = true;
+          srcVideo.playsInline = true;
+          srcVideo.srcObject = res.stream;
+          camCropVideoRef.current = srcVideo;
+          await srcVideo.play().catch(() => {});
+
+          const outW = Math.min(1920, Math.max(640, res.actualWidth || 1280));
+          const outH = Math.min(1080, Math.max(480, res.actualHeight || 720));
+          const cropCanvas = document.createElement('canvas');
+          cropCanvas.width = outW;
+          cropCanvas.height = outH;
+          const ctx = cropCanvas.getContext('2d');
+          if (ctx && typeof cropCanvas.captureStream === 'function') {
+            const drawMacroFrame = () => {
+              if (!camCropVideoRef.current) return;
+              if (srcVideo.readyState >= 2 && srcVideo.videoWidth > 0 && srcVideo.videoHeight > 0) {
+                const zoomFactor = Math.max(1, liveDigitalCropZoomRef.current);
+                const sw = srcVideo.videoWidth / zoomFactor;
+                const sh = srcVideo.videoHeight / zoomFactor;
+                const sx = (srcVideo.videoWidth - sw) / 2;
+                const sy = (srcVideo.videoHeight - sh) / 2;
+                ctx.drawImage(srcVideo, sx, sy, sw, sh, 0, 0, outW, outH);
+              }
+              camCropRafRef.current = requestAnimationFrame(drawMacroFrame);
+            };
+            drawMacroFrame();
+            const croppedStream = cropCanvas.captureStream(30);
+            for (const audioTrack of res.stream.getAudioTracks()) {
+              croppedStream.addTrack(audioTrack);
+            }
+            camCropStreamRef.current = croppedStream;
+            recordStream = croppedStream;
+          }
+        } catch {
+          stopCropPipeline();
+          recordStream = res.stream;
+        }
+      }
+
       const chunks: BlobPart[] = [];
       const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus')
         ? 'video/webm;codecs=vp8,opus'
@@ -720,8 +971,8 @@ export function RadioTransceiverPanel({
             ? 3_200_000
             : 1_800_000;
       const recorder = mimeType
-        ? new MediaRecorder(res.stream, { mimeType, videoBitsPerSecond: bps })
-        : new MediaRecorder(res.stream, { videoBitsPerSecond: bps });
+        ? new MediaRecorder(recordStream, { mimeType, videoBitsPerSecond: bps })
+        : new MediaRecorder(recordStream, { videoBitsPerSecond: bps });
       camRecorderRef.current = recorder;
 
       recorder.ondataavailable = (ev) => {
@@ -729,6 +980,7 @@ export function RadioTransceiverPanel({
       };
       recorder.onstop = () => {
         stopRecordingTimer();
+        stopCropPipeline();
         setIsRecordingVideo(false);
         const outMime = recorder.mimeType || 'video/webm';
         const ext = outMime.includes('mp4') ? 'mp4' : 'webm';
@@ -758,6 +1010,7 @@ export function RadioTransceiverPanel({
         });
       }, 1000);
     } catch {
+      stopCropPipeline();
       setCameraError(t.media.cameraDenied);
     }
   };
@@ -806,8 +1059,61 @@ export function RadioTransceiverPanel({
     cameraSettings.lensMode === 'wide'
       ? 1
       : cameraSettings.lensMode === 'macro'
-        ? Math.max(1, Math.max(2.2, cameraSettings.zoomLevel) / appliedCallHwZoom)
+        ? Math.max(1, Math.max(3.5, cameraSettings.zoomLevel) / appliedCallHwZoom)
         : 1;
+
+  const triggerViewfinderFocus = useCallback(
+    async (
+      normX: number,
+      normY: number,
+      track: MediaStreamTrack | undefined | null,
+      cssScale: number,
+      target: 'modal' | 'call',
+    ) => {
+      const clampedX = Math.max(0.06, Math.min(0.94, normX));
+      const clampedY = Math.max(0.06, Math.min(0.94, normY));
+      const scale = Math.max(1, cssScale);
+      const sensorX = Math.max(0.05, Math.min(0.95, 0.5 + (clampedX - 0.5) / scale));
+      const sensorY = Math.max(0.05, Math.min(0.95, 0.5 + (clampedY - 0.5) / scale));
+
+      const setReticle = target === 'modal' ? setFocusReticle : setCallFocusReticle;
+      const timerRef = target === 'modal' ? focusTimerRef : callFocusTimerRef;
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+      }
+
+      const key = Date.now();
+      setReticle({
+        xPct: Math.round(clampedX * 100),
+        yPct: Math.round(clampedY * 100),
+        key,
+        locked: false,
+      });
+
+      await focusCameraAtPoint(track, sensorX, sensorY, cameraSettings.lensMode);
+      setReticle((prev) => (prev && prev.key === key ? { ...prev, locked: true } : prev));
+      timerRef.current = window.setTimeout(() => {
+        setReticle((prev) => (prev && prev.key === key ? null : prev));
+      }, 1500);
+    },
+    [cameraSettings.lensMode],
+  );
+
+  const handleTapFocusRect = useCallback(
+    (
+      e: React.MouseEvent<HTMLDivElement>,
+      track: MediaStreamTrack | undefined | null,
+      cssScale: number,
+      target: 'modal' | 'call',
+    ) => {
+      const rect = e.currentTarget.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const normX = (e.clientX - rect.left) / rect.width;
+      const normY = (e.clientY - rect.top) / rect.height;
+      void triggerViewfinderFocus(normX, normY, track, cssScale, target);
+    },
+    [triggerViewfinderFocus],
+  );
 
   const handleSubmitConnect = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1500,7 +1806,18 @@ export function RadioTransceiverPanel({
             </div>
           ) : null}
 
-          <div className="relative rounded-2xl overflow-hidden bg-slate-900 min-h-[220px] flex items-center justify-center">
+          <div
+            onClick={(e) => {
+              if (localVideoStream && remoteEntries.length === 0 && remoteFrameEntries.length === 0) {
+                handleTapFocusRect(e, localVideoStream.getVideoTracks()[0], cssCallPreviewScale, 'call');
+              }
+            }}
+            className={`relative rounded-2xl overflow-hidden bg-slate-900 min-h-[220px] flex items-center justify-center ${
+              localVideoStream && remoteEntries.length === 0 && remoteFrameEntries.length === 0
+                ? 'cursor-crosshair'
+                : ''
+            }`}
+          >
             {remoteEntries.length > 0 ? (
               <div className="grid grid-cols-1 gap-2 w-full">
                 {remoteEntries.map(([peerId, stream]) => (
@@ -1535,8 +1852,57 @@ export function RadioTransceiverPanel({
               </div>
             ) : null}
 
+            {localVideoStream && remoteEntries.length === 0 && remoteFrameEntries.length === 0 ? (
+              <>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void triggerViewfinderFocus(
+                      0.5,
+                      0.5,
+                      localVideoStream.getVideoTracks()[0],
+                      cssCallPreviewScale,
+                      'call',
+                    );
+                  }}
+                  className="absolute bottom-2.5 start-2.5 z-10 px-2.5 py-1 rounded-lg bg-black/70 hover:bg-black/85 border border-white/20 text-white text-[11px] font-bold flex items-center gap-1"
+                >
+                  <Crosshair className="w-3.5 h-3.5 text-amber-400" />
+                  <span>{mobileCopy.focusCenterBtn}</span>
+                </button>
+                {callFocusReticle ? (
+                  <div
+                    key={callFocusReticle.key}
+                    style={{
+                      left: `${callFocusReticle.xPct}%`,
+                      top: `${callFocusReticle.yPct}%`,
+                      transform: 'translate(-50%, -50%)',
+                    }}
+                    className={`pointer-events-none absolute z-20 w-14 h-14 rounded-lg border-2 transition-all duration-200 flex items-center justify-center ${
+                      callFocusReticle.locked
+                        ? 'border-emerald-400 scale-90 shadow-[0_0_12px_rgba(52,211,153,0.75)]'
+                        : 'border-amber-400 scale-110 shadow-[0_0_12px_rgba(251,191,36,0.75)]'
+                    }`}
+                  >
+                    <span
+                      className={`w-2 h-2 rounded-full ${
+                        callFocusReticle.locked ? 'bg-emerald-400' : 'bg-amber-400 animate-ping'
+                      }`}
+                    />
+                  </div>
+                ) : null}
+              </>
+            ) : null}
+
             {localVideoStream && (remoteEntries.length > 0 || remoteFrameEntries.length > 0) ? (
-              <div className="absolute bottom-2.5 end-2.5 w-24 h-32 rounded-xl overflow-hidden border-2 border-white/80 shadow-lg bg-black">
+              <div
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleTapFocusRect(e, localVideoStream.getVideoTracks()[0], cssCallPreviewScale, 'call');
+                }}
+                className="absolute bottom-2.5 end-2.5 w-24 h-32 rounded-xl overflow-hidden border-2 border-white/80 shadow-lg bg-black cursor-crosshair"
+              >
                 <StreamVideo
                   stream={localVideoStream}
                   muted
@@ -1774,6 +2140,125 @@ export function RadioTransceiverPanel({
               </button>
             </div>
           </div>
+        </div>
+
+        {/* Dedicated Flashlight Dark-Signaling & Pattern Deck right beneath Phone Call / PTT */}
+        <div className="w-full rounded-2xl bg-slate-900 dark:bg-slate-950 text-white border border-slate-700 dark:border-slate-800 p-3 flex flex-col gap-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <div
+                className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 transition-all ${
+                  torchBeamLit
+                    ? 'bg-amber-400 text-slate-950 shadow-md shadow-amber-400/40'
+                    : 'bg-slate-800 text-amber-400'
+                }`}
+              >
+                <Flashlight className="w-4 h-4" />
+              </div>
+              <span className="text-xs font-bold text-white truncate">
+                {mobileCopy.torchPanelTitle}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onPointerDown={() => {
+                  triggerHaptic(18);
+                  setTorchManualHold(true);
+                }}
+                onPointerUp={() => setTorchManualHold(false)}
+                onPointerLeave={() => setTorchManualHold(false)}
+                onPointerCancel={() => setTorchManualHold(false)}
+                className={`min-h-[36px] px-2.5 py-1 rounded-xl text-[11px] font-bold select-none touch-none transition-colors whitespace-nowrap ${
+                  torchManualHold
+                    ? 'bg-amber-400 text-slate-950'
+                    : 'bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700'
+                }`}
+              >
+                {mobileCopy.torchManualSignalBtn}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  triggerHaptic(22);
+                  setTorchError(null);
+                  setTorchActive((prev) => !prev);
+                }}
+                className={`min-h-[36px] px-3 py-1 rounded-xl text-[11px] font-bold flex items-center gap-1.5 transition-all active:scale-95 whitespace-nowrap ${
+                  torchActive
+                    ? 'bg-red-600 hover:bg-red-500 text-white'
+                    : 'bg-amber-500 hover:bg-amber-400 text-slate-950'
+                }`}
+              >
+                <Power className="w-3.5 h-3.5" />
+                <span>{torchActive ? mobileCopy.torchOffBtn : mobileCopy.torchOnBtn}</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Torch Brightness Slider (10% to 100%) */}
+          <div className="flex items-center gap-2.5">
+            <Sun className="w-4 h-4 text-amber-400 shrink-0" />
+            <span className="text-[11px] font-semibold text-slate-300 whitespace-nowrap">
+              {mobileCopy.torchBrightnessLabel}
+            </span>
+            <input
+              type="range"
+              min={10}
+              max={100}
+              step={5}
+              value={torchBrightness}
+              onChange={(e) => setTorchBrightness(Number(e.target.value))}
+              className="flex-1 accent-amber-400"
+            />
+            <span className="font-mono text-xs font-bold text-amber-400 w-10 text-end tabular-nums">
+              {torchBrightness}%
+            </span>
+          </div>
+
+          {/* 6 Signaling Patterns: Steady, Spaced Blink, Continuous Strobe, 2-Blink+Pause, 3-Blink+Pause, SOS */}
+          <div className="grid grid-cols-3 gap-1.5">
+            {(
+              [
+                ['steady', mobileCopy.torchPatternSteady],
+                ['slow-blink', mobileCopy.torchPatternSlow],
+                ['continuous-blink', mobileCopy.torchPatternContinuous],
+                ['double-pause', mobileCopy.torchPatternDouble],
+                ['triple-pause', mobileCopy.torchPatternTriple],
+                ['sos', mobileCopy.torchPatternSos],
+              ] as Array<[TorchPattern, string]>
+            ).map(([patKey, label]) => {
+              const selected = torchPattern === patKey;
+              return (
+                <button
+                  key={patKey}
+                  type="button"
+                  onClick={() => {
+                    triggerHaptic(15);
+                    setTorchError(null);
+                    setTorchPattern(patKey);
+                    setTorchActive(true);
+                  }}
+                  className={`min-h-[36px] px-2 py-1 rounded-xl text-[11px] font-bold transition-all active:scale-95 truncate ${
+                    selected && torchActive
+                      ? 'bg-amber-400 text-slate-950 shadow-sm'
+                      : selected
+                        ? 'bg-slate-700 text-amber-300 border border-amber-500/60'
+                        : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700/80'
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+
+          {torchError ? (
+            <p className="text-[11px] text-amber-300 bg-amber-950/50 border border-amber-800/70 rounded-xl px-2.5 py-1.5">
+              {torchError}
+            </p>
+          ) : null}
         </div>
 
         {/* Inline Audio Volume, Audio Quality & Wind Suppression Right Next to PTT / Call */}
@@ -2304,7 +2789,7 @@ export function RadioTransceiverPanel({
                 <input
                   type="range"
                   min={camZoomRange.min}
-                  max={Math.min(8.0, Math.max(5.0, camZoomRange.max))}
+                  max={Math.max(8.0, camZoomRange.max)}
                   step={0.1}
                   value={effectiveZoom}
                   onChange={(e) =>
@@ -2329,7 +2814,17 @@ export function RadioTransceiverPanel({
 
             {cameraStreamActive ? (
               <div className="relative rounded-2xl overflow-hidden bg-black border border-slate-800">
-                <div className="overflow-hidden max-h-[300px]">
+                <div
+                  onClick={(e) =>
+                    handleTapFocusRect(
+                      e,
+                      camStreamRef.current?.getVideoTracks()[0],
+                      cssModalPreviewScale,
+                      'modal',
+                    )
+                  }
+                  className="relative overflow-hidden max-h-[300px] cursor-crosshair select-none"
+                >
                   <video
                     ref={camVideoRef}
                     autoPlay
@@ -2343,14 +2838,55 @@ export function RadioTransceiverPanel({
                       cameraSettings.lensMode === 'wide' ? 'object-contain' : 'object-cover'
                     }`}
                   />
+                  {focusReticle ? (
+                    <div
+                      key={focusReticle.key}
+                      style={{
+                        left: `${focusReticle.xPct}%`,
+                        top: `${focusReticle.yPct}%`,
+                        transform: 'translate(-50%, -50%)',
+                      }}
+                      className={`pointer-events-none absolute z-20 w-16 h-16 rounded-lg border-2 transition-all duration-200 flex items-center justify-center ${
+                        focusReticle.locked
+                          ? 'border-emerald-400 scale-90 shadow-[0_0_14px_rgba(52,211,153,0.8)]'
+                          : 'border-amber-400 scale-110 shadow-[0_0_14px_rgba(251,191,36,0.8)]'
+                      }`}
+                    >
+                      <span
+                        className={`w-2 h-2 rounded-full ${
+                          focusReticle.locked ? 'bg-emerald-400' : 'bg-amber-400 animate-ping'
+                        }`}
+                      />
+                    </div>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void triggerViewfinderFocus(
+                        0.5,
+                        0.5,
+                        camStreamRef.current?.getVideoTracks()[0],
+                        cssModalPreviewScale,
+                        'modal',
+                      );
+                    }}
+                    className="absolute bottom-2.5 start-2.5 z-10 px-2.5 py-1 rounded-lg bg-black/70 hover:bg-black/85 border border-white/20 text-white text-[11px] font-bold flex items-center gap-1"
+                  >
+                    <Crosshair className="w-3.5 h-3.5 text-amber-400" />
+                    <span>{mobileCopy.focusCenterBtn}</span>
+                  </button>
+                  <div className="pointer-events-none absolute bottom-2.5 end-2.5 z-10 px-2 py-1 rounded-md bg-black/60 text-[10px] font-medium text-slate-200">
+                    {mobileCopy.tapToFocusHint}
+                  </div>
                 </div>
                 {camActiveLabel ? (
-                  <div className="absolute top-3 end-3 px-2 py-0.5 rounded-md bg-black/65 text-[10px] font-mono text-slate-200 max-w-[160px] truncate">
+                  <div className="pointer-events-none absolute top-3 end-3 px-2 py-0.5 rounded-md bg-black/65 text-[10px] font-mono text-slate-200 max-w-[160px] truncate">
                     {camActiveLabel}
                   </div>
                 ) : null}
                 {isRecordingVideo ? (
-                  <div className="absolute top-3 start-3 px-2.5 py-1 rounded-lg bg-red-600 text-white font-mono text-xs font-bold flex items-center gap-1.5 tabular-nums">
+                  <div className="pointer-events-none absolute top-3 start-3 px-2.5 py-1 rounded-lg bg-red-600 text-white font-mono text-xs font-bold flex items-center gap-1.5 tabular-nums">
                     <span className="w-2 h-2 rounded-full bg-white animate-pulse" />
                     <span>
                       {String(Math.floor(recordSeconds / 60)).padStart(2, '0')}:

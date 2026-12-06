@@ -46,6 +46,14 @@ export type LensMode = 'wide' | 'standard' | 'macro';
 
 export type FlashMode = 'off' | 'auto' | 'on-capture' | 'always-on';
 
+export type TorchPattern =
+  | 'steady'
+  | 'slow-blink'
+  | 'continuous-blink'
+  | 'double-pause'
+  | 'triple-pause'
+  | 'sos';
+
 export type CameraResolutionPreset = 'auto' | '4k' | '1080p' | '720p';
 
 export interface CameraSettings {

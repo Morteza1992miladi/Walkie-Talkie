@@ -3,6 +3,8 @@ import type { AudioQuality } from '../types/intercom';
 let sharedAudioCtx: AudioContext | null = null;
 let keepAliveOsc: OscillatorNode | null = null;
 let keepAliveGain: GainNode | null = null;
+let sharedPcmCompressor: DynamicsCompressorNode | null = null;
+let sharedPcmGain: GainNode | null = null;
 
 export function getAudioContext(): AudioContext {
   if (!sharedAudioCtx) {
@@ -15,6 +17,34 @@ export function getAudioContext(): AudioContext {
     void sharedAudioCtx.resume();
   }
   return sharedAudioCtx;
+}
+
+export function unlockAudioPlayback(): void {
+  try {
+    const ctx = getAudioContext();
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function getPcmAudioDestination(speakerGain: number): { ctx: AudioContext; destination: AudioNode } {
+  const ctx = getAudioContext();
+  if (!sharedPcmCompressor || !sharedPcmGain) {
+    const compressor = ctx.createDynamicsCompressor();
+    compressor.threshold.value = -20;
+    compressor.knee.value = 18;
+    compressor.ratio.value = 5;
+    const gain = ctx.createGain();
+    compressor.connect(gain);
+    gain.connect(ctx.destination);
+    sharedPcmCompressor = compressor;
+    sharedPcmGain = gain;
+  }
+  sharedPcmGain.gain.value = Math.min(3.0, Math.max(0.2, speakerGain));
+  return { ctx, destination: sharedPcmCompressor };
 }
 
 export function startSilentKeepAliveAudio(channelLabel: string): void {

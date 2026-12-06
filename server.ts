@@ -59,6 +59,7 @@ interface ConnectedPeer {
   joinedAt: number;
   ws: WebSocket;
   isAlive: boolean;
+  missedPings: number;
 }
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -438,7 +439,7 @@ async function startServer() {
 
   app.post('/api/channels/join', (req, res) => {
     const ip = getClientIp(req);
-    if (isRateLimited(`join:${ip}`, 15, 60_000)) {
+    if (isRateLimited(`join:${ip}`, 120, 60_000)) {
       res.status(429).json({ error: 'RATE_LIMITED' });
       return;
     }
@@ -449,6 +450,8 @@ async function startServer() {
     const action = req.body?.action === 'create' || req.body?.action === 'join' ? req.body.action : 'auto';
     const deviceName = sanitizeDeviceName(req.body?.deviceName, 'Field-Unit');
     const avatarDataUrl = sanitizeAvatar(req.body?.avatarDataUrl);
+    const rawPreferredPeerId = typeof req.body?.preferredPeerId === 'string' ? req.body.preferredPeerId.trim() : '';
+    const preferredPeerId = /^[a-zA-Z0-9-]{8,64}$/.test(rawPreferredPeerId) ? rawPreferredPeerId : '';
 
     if (channelCode.length < 2) {
       res.status(400).json({ error: 'INVALID_CHANNEL' });
@@ -497,7 +500,7 @@ async function startServer() {
       saveStore();
     }
 
-    const peerId = crypto.randomUUID();
+    const peerId = preferredPeerId || crypto.randomUUID();
     const roomToken = signToken({
       peerId,
       channelCode,
@@ -638,8 +641,17 @@ async function startServer() {
       joinedAt: Date.now(),
       ws,
       isAlive: true,
+      missedPings: 0,
     };
 
+    const existingPeer = room.get(peerId);
+    if (existingPeer && existingPeer.ws !== ws) {
+      try {
+        existingPeer.ws.close();
+      } catch {
+        // ignore
+      }
+    }
     room.set(peerId, peer);
 
     ws.send(
@@ -651,29 +663,34 @@ async function startServer() {
       }),
     );
 
-    broadcastToRoom(
-      channelCode,
-      {
-        type: 'peer:joined',
-        peer: {
-          peerId: peer.peerId,
-          deviceName: peer.deviceName,
-          avatarDataUrl: peer.avatarDataUrl,
-          mode: peer.mode,
-          talking: peer.talking,
-          videoActive: peer.videoActive,
-          status: peer.status,
-          joinedAt: peer.joinedAt,
+    if (!existingPeer) {
+      broadcastToRoom(
+        channelCode,
+        {
+          type: 'peer:joined',
+          peer: {
+            peerId: peer.peerId,
+            deviceName: peer.deviceName,
+            avatarDataUrl: peer.avatarDataUrl,
+            mode: peer.mode,
+            talking: peer.talking,
+            videoActive: peer.videoActive,
+            status: peer.status,
+            joinedAt: peer.joinedAt,
+          },
         },
-      },
-      peerId,
-    );
+        peerId,
+      );
+    }
 
     ws.on('pong', () => {
       peer.isAlive = true;
+      peer.missedPings = 0;
     });
 
     ws.on('message', (rawData) => {
+      peer.isAlive = true;
+      peer.missedPings = 0;
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(rawData.toString('utf8')) as Record<string, unknown>;
@@ -856,6 +873,9 @@ async function startServer() {
     ws.on('close', () => {
       const currentRoom = rooms.get(channelCode);
       if (currentRoom) {
+        const currentPeer = currentRoom.get(peerId);
+        // Only remove if this exact WebSocket is still the active socket for peerId
+        if (currentPeer && currentPeer.ws !== ws) return;
         currentRoom.delete(peerId);
         if (currentRoom.size === 0) {
           rooms.delete(channelCode);
@@ -873,11 +893,27 @@ async function startServer() {
     for (const room of rooms.values()) {
       for (const peer of room.values()) {
         if (!peer.isAlive) {
-          peer.ws.terminate();
-          continue;
+          peer.missedPings += 1;
+          if (peer.missedPings >= 3) {
+            peer.ws.terminate();
+            continue;
+          }
         }
         peer.isAlive = false;
-        peer.ws.ping();
+        try {
+          peer.ws.ping();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    for (const entry of radarPeers.values()) {
+      if (entry.ws.readyState === WebSocket.OPEN) {
+        try {
+          entry.ws.ping();
+        } catch {
+          // ignore
+        }
       }
     }
   }, 20_000);
