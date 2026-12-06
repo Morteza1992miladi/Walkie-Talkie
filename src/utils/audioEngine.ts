@@ -1,14 +1,113 @@
 let sharedAudioCtx: AudioContext | null = null;
+let keepAliveOsc: OscillatorNode | null = null;
+let keepAliveGain: GainNode | null = null;
 
 export function getAudioContext(): AudioContext {
   if (!sharedAudioCtx) {
-    const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const Ctx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     sharedAudioCtx = new Ctx({ latencyHint: 'interactive' });
   }
   if (sharedAudioCtx.state === 'suspended') {
     void sharedAudioCtx.resume();
   }
   return sharedAudioCtx;
+}
+
+export function startSilentKeepAliveAudio(channelLabel: string): void {
+  try {
+    const ctx = getAudioContext();
+    if (!keepAliveOsc) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.frequency.value = 18;
+      gain.gain.value = 0.0001;
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      keepAliveOsc = osc;
+      keepAliveGain = gain;
+    }
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: `WaveLink · ${channelLabel}`,
+        artist: 'Active Intercom Channel',
+      });
+      navigator.mediaSession.playbackState = 'playing';
+    }
+  } catch {
+    // Optional background keep-alive
+  }
+}
+
+export function stopSilentKeepAliveAudio(): void {
+  try {
+    if (keepAliveOsc) {
+      keepAliveOsc.stop();
+      keepAliveOsc.disconnect();
+      keepAliveOsc = null;
+    }
+    if (keepAliveGain) {
+      keepAliveGain.disconnect();
+      keepAliveGain = null;
+    }
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.playbackState = 'none';
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+export interface RemoteAudioBoostHandle {
+  updateGain: (speakerGain: number) => void;
+  destroy: () => void;
+}
+
+export function attachRemoteAudioBoost(
+  stream: MediaStream,
+  initialGain: number,
+): RemoteAudioBoostHandle | null {
+  try {
+    const ctx = getAudioContext();
+    const source = ctx.createMediaStreamSource(stream);
+    const compressor = ctx.createDynamicsCompressor();
+    compressor.threshold.value = -24;
+    compressor.knee.value = 18;
+    compressor.ratio.value = 6;
+    compressor.attack.value = 0.003;
+    compressor.release.value = 0.18;
+
+    const gain = ctx.createGain();
+    // Apply extra amplification beyond HTMLAudioElement's 1.0 ceiling (up to 3.0 total)
+    gain.gain.value = Math.max(0, initialGain - 1);
+
+    source.connect(compressor);
+    compressor.connect(gain);
+    gain.connect(ctx.destination);
+
+    return {
+      updateGain: (nextGain: number) => {
+        try {
+          gain.gain.setTargetAtTime(Math.max(0, nextGain - 1), ctx.currentTime, 0.02);
+        } catch {
+          gain.gain.value = Math.max(0, nextGain - 1);
+        }
+      },
+      destroy: () => {
+        try {
+          source.disconnect();
+          compressor.disconnect();
+          gain.disconnect();
+        } catch {
+          // Ignore
+        }
+      },
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function playPttStartCue(): void {

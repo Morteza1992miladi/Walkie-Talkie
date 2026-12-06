@@ -26,21 +26,40 @@ function stripRedundantSdpLines(rawSdp: string): string {
   const lines = rawSdp.split(/\r?\n/);
   const kept: string[] = [];
   let opusPayload: string | null = null;
+  let hasUdpCandidate = false;
 
   for (const line of lines) {
-    const m = line.match(/^a=rtpmap:(\d+)\s+opus\/48000/i);
-    if (m) {
-      opusPayload = m[1];
-      break;
+    if (!opusPayload) {
+      const m = line.match(/^a=rtpmap:(\d+)\s+opus\/48000/i);
+      if (m) opusPayload = m[1];
+    }
+    if (line.startsWith('a=candidate:') && /\s+udp\s+/i.test(line)) {
+      hasUdpCandidate = true;
     }
   }
 
+  let keptCandidates = 0;
   for (const line of lines) {
     if (!line) continue;
-    // Remove verbose RTP header extensions & secondary codecs to make QR compact & fast to scan
+    // Strip heavy metadata that WebRTC recreates or ignores, keeping QR dense & super fast to scan
     if (line.startsWith('a=extmap:')) continue;
     if (line.startsWith('a=extmap-allow-mixed')) continue;
     if (line.startsWith('a=msid-semantic:')) continue;
+    if (line.startsWith('a=msid:')) continue;
+    if (line.startsWith('a=ssrc:')) continue;
+    if (line.startsWith('a=ssrc-group:')) continue;
+    if (line.startsWith('a=rtcp:')) continue;
+    if (line.startsWith('a=end-of-candidates')) continue;
+
+    if (line.startsWith('a=candidate:')) {
+      // Drop TCP candidates if UDP exists, and limit to first 4 candidates to keep QR small
+      if (hasUdpCandidate && /\s+tcp\s+/i.test(line)) continue;
+      // Drop link-local IPv6 fe80:: candidates when IPv4 UDP candidate is available
+      if (hasUdpCandidate && /\s+fe80:/i.test(line)) continue;
+      if (keptCandidates >= 4) continue;
+      keptCandidates++;
+    }
+
     if (line.startsWith('a=rtcp-fb:') && opusPayload && !line.startsWith(`a=rtcp-fb:${opusPayload} `)) {
       continue;
     }
@@ -96,7 +115,7 @@ export async function encodeCompactSignal(payload: {
 }): Promise<string> {
   const compact: CompactSignalPayload = {
     t: payload.t,
-    n: payload.n.slice(0, 28),
+    n: payload.n.slice(0, 24),
     s: stripRedundantSdpLines(payload.sdp.sdp ?? ''),
   };
   const jsonBytes = new TextEncoder().encode(JSON.stringify(compact));

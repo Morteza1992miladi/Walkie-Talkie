@@ -84,7 +84,6 @@ export async function deriveChannelTopic(channelCode: string, passcode: string):
     }
     return `wavelink/v2/${hex}`;
   }
-  // Fallback deterministic 64-bit FNV-1a hex if crypto.subtle unavailable
   let h1 = 0x811c9dc5;
   let h2 = 0x01000193;
   for (let i = 0; i < raw.length; i++) {
@@ -100,7 +99,10 @@ export class ServerlessMqttSignaling {
   private ws: WebSocket | null = null;
   private buffer: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(0));
   private pingTimer: number | null = null;
+  private reconnectTimer: number | null = null;
   private closed = false;
+  private hasConnectedOnce = false;
+  private brokerIndex = 0;
   private topic = '';
   private clientId: string;
   private onMessageCb: (payload: string) => void;
@@ -125,15 +127,49 @@ export class ServerlessMqttSignaling {
     this.tryBroker(0);
   }
 
+  isOpen(): boolean {
+    return !this.closed && this.ws?.readyState === WebSocket.OPEN;
+  }
+
+  ensureConnected(): void {
+    if (this.closed) return;
+    if (!this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING) {
+      if (this.reconnectTimer !== null) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      this.tryBroker(this.brokerIndex % MQTT_BROKERS.length);
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.closed || this.reconnectTimer !== null) return;
+    this.reconnectTimer = globalThis.setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.closed) {
+        this.brokerIndex = (this.brokerIndex + 1) % MQTT_BROKERS.length;
+        this.tryBroker(this.brokerIndex);
+      }
+    }, 1500) as unknown as number;
+  }
+
   private tryBroker(index: number): void {
     if (this.closed) return;
     if (index >= MQTT_BROKERS.length) {
-      this.onErrorCb();
+      if (this.hasConnectedOnce) {
+        // Already had a session; keep retrying in background until user presses disconnect
+        this.scheduleReconnect();
+      } else {
+        this.onErrorCb();
+      }
       return;
     }
 
+    this.brokerIndex = index;
+    this.buffer = new Uint8Array(new ArrayBuffer(0));
     const url = MQTT_BROKERS[index];
     let settled = false;
+    const uniqueClientId = `${this.clientId}-${Math.random().toString(36).slice(2, 5)}`;
     const ws = new WebSocket(url, 'mqtt');
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
@@ -151,10 +187,15 @@ export class ServerlessMqttSignaling {
     }, 4500);
 
     ws.onopen = () => {
-      ws.send(buildConnectPacket(this.clientId));
+      if (this.closed) {
+        ws.close();
+        return;
+      }
+      ws.send(buildConnectPacket(uniqueClientId));
     };
 
     ws.onmessage = (event) => {
+      if (this.closed) return;
       const chunk = new Uint8Array(event.data as ArrayBuffer);
       this.buffer = concatBytes(this.buffer, chunk);
       this.parsePackets(
@@ -164,12 +205,14 @@ export class ServerlessMqttSignaling {
         () => {
           if (!settled) {
             settled = true;
+            this.hasConnectedOnce = true;
             clearTimeout(connectTimeout);
+            if (this.pingTimer !== null) clearInterval(this.pingTimer);
             this.pingTimer = globalThis.setInterval(() => {
               if (ws.readyState === WebSocket.OPEN) {
                 ws.send(toArrayBufferView([0xc0, 0x00]));
               }
-            }, 20_000) as unknown as number;
+            }, 18_000) as unknown as number;
             this.onConnectedCb();
           }
         },
@@ -177,7 +220,7 @@ export class ServerlessMqttSignaling {
     };
 
     ws.onerror = () => {
-      if (!settled) {
+      if (!settled && !this.closed) {
         settled = true;
         clearTimeout(connectTimeout);
         try {
@@ -195,9 +238,13 @@ export class ServerlessMqttSignaling {
         clearInterval(this.pingTimer);
         this.pingTimer = null;
       }
-      if (!settled && !this.closed) {
+      if (this.closed) return;
+      if (!settled) {
         settled = true;
         this.tryBroker(index + 1);
+      } else if (this.hasConnectedOnce) {
+        // Lost connection while in background / network switch -> auto reconnect seamlessly
+        this.scheduleReconnect();
       }
     };
   }
@@ -234,15 +281,12 @@ export class ServerlessMqttSignaling {
       this.buffer = nextBuf;
 
       if (packetType === 2) {
-        // CONNACK
         if (body.length >= 2 && body[1] === 0x00) {
           onConnAck();
         }
       } else if (packetType === 9) {
-        // SUBACK
         onSubAck();
       } else if (packetType === 3) {
-        // PUBLISH
         if (body.length >= 2) {
           const topicLen = (body[0] << 8) | body[1];
           let pos = 2 + topicLen;
@@ -269,6 +313,10 @@ export class ServerlessMqttSignaling {
     if (this.pingTimer !== null) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
+    }
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
     }
     if (this.ws) {
       try {

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import jsQR from 'jsqr';
 import {
+  Camera,
   Check,
   Copy,
   Lock,
@@ -11,6 +12,7 @@ import {
   Shield,
   Smartphone,
   Sun,
+  Trash2,
   User,
   Volume2,
   Wifi,
@@ -22,6 +24,7 @@ import type { MobileCopy } from '../i18n/mobileCopy';
 import { QrCodeDisplay } from './QrCodeDisplay';
 import { PWAInstallButton } from './PWAInstallButton';
 import { getCustomServerUrl, resolveApiUrl, setCustomServerUrl } from '../utils/serverUrl';
+import { compressAvatarToDataUrl } from '../utils/imageCompress';
 
 interface ConnectionSecurityPanelProps {
   t: TranslationDict;
@@ -29,6 +32,8 @@ interface ConnectionSecurityPanelProps {
   mode: TransportMode;
   deviceName: string;
   onChangeDeviceName: (name: string) => void;
+  avatarDataUrl?: string;
+  onChangeAvatar: (avatarUrl: string | undefined) => void;
   audioSettings: AudioSettings;
   onUpdateAudioSettings: (patch: Partial<AudioSettings>) => void;
   authUser: AuthUser | null;
@@ -42,6 +47,7 @@ interface ConnectionSecurityPanelProps {
   offlineOfferCode: string;
   offlineAnswerCode: string;
   offlineConnected: boolean;
+  offlineGenerating: boolean;
   onStartOfflineHost: () => Promise<string>;
   onJoinOfflineHost: (offerCode: string) => Promise<string>;
   onCompleteOfflineHost: (answerCode: string) => Promise<void>;
@@ -54,6 +60,8 @@ export function ConnectionSecurityPanel({
   mode,
   deviceName,
   onChangeDeviceName,
+  avatarDataUrl,
+  onChangeAvatar,
   audioSettings,
   onUpdateAudioSettings,
   authUser,
@@ -67,6 +75,7 @@ export function ConnectionSecurityPanel({
   offlineOfferCode,
   offlineAnswerCode,
   offlineConnected,
+  offlineGenerating,
   onStartOfflineHost,
   onJoinOfflineHost,
   onCompleteOfflineHost,
@@ -86,6 +95,7 @@ export function ConnectionSecurityPanel({
   const [serverUrlInput, setServerUrlInput] = useState(() => getCustomServerUrl());
   const [serverUrlSaved, setServerUrlSaved] = useState(false);
 
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
   const scanVideoRef = useRef<HTMLVideoElement | null>(null);
   const scanStreamRef = useRef<MediaStream | null>(null);
   const scanRafRef = useRef<number | null>(null);
@@ -114,6 +124,33 @@ export function ConnectionSecurityPanel({
   useEffect(() => {
     return () => stopQrScanner();
   }, [stopQrScanner]);
+
+  const applyCodeValue = async (rawCode: string) => {
+    setOfflineError(null);
+    const cleaned = rawCode.trim();
+    if (!cleaned.startsWith('WL1:') && !cleaned.startsWith('WL0:')) {
+      setOfflineError(
+        t.dir === 'rtl'
+          ? 'کد نامعتبر است. ابتدا روی یکی از گوشی‌ها «ساخت کد اتصال (میزبان)» را بزنید و کد یا QR همان بخش را اسکن یا وارد کنید.'
+          : 'Invalid pairing code. Tap "Host Offline Link" on one device first and scan/paste that WL1 code.',
+      );
+      return;
+    }
+    try {
+      if (offlineRole === 'host') {
+        await onCompleteOfflineHost(cleaned);
+      } else {
+        await onJoinOfflineHost(cleaned);
+      }
+      setPasteInput('');
+    } catch {
+      setOfflineError(
+        t.dir === 'rtl'
+          ? 'برقراری ارتباط مستقیم ناموفق بود. مطمئن شوید هر دو گوشی به یک هات‌اسپات متصل هستند و کد میزبان/مهمان را درست وارد کرده‌اید.'
+          : 'Direct hotspot pairing failed. Ensure both phones are on the same Wi-Fi hotspot and retry.',
+      );
+    }
+  };
 
   const startQrScanner = async () => {
     setOfflineError(null);
@@ -156,6 +193,19 @@ export function ConnectionSecurityPanel({
     } catch {
       setOfflineError(t.media.cameraDenied);
       stopQrScanner();
+    }
+  };
+
+  const handleAvatarFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const compressed = await compressAvatarToDataUrl(file);
+      onChangeAvatar(compressed);
+    } catch {
+      // ignore invalid image
+    } finally {
+      e.target.value = '';
     }
   };
 
@@ -203,35 +253,17 @@ export function ConnectionSecurityPanel({
     }
   };
 
-  const applyCodeValue = async (rawCode: string) => {
+  const handleStartHostClick = async () => {
     setOfflineError(null);
-    const cleaned = rawCode.trim();
-    if (!cleaned.startsWith('WL1:') && !cleaned.startsWith('WL0:')) {
-      setOfflineError(
-        t.dir === 'rtl'
-          ? 'کد نامعتبر است. ابتدا روی یکی از گوشی‌ها «ساخت کد اتصال (میزبان)» را بزنید و کد یا QR همان بخش را اسکن یا وارد کنید.'
-          : 'Invalid pairing code. Tap "Host Offline Link" on one device first and scan/paste that WL1 code.',
-      );
-      return;
-    }
     try {
-      if (offlineRole === 'host') {
-        await onCompleteOfflineHost(cleaned);
-      } else {
-        await onJoinOfflineHost(cleaned);
-      }
-      setPasteInput('');
+      await onStartOfflineHost();
     } catch {
       setOfflineError(
         t.dir === 'rtl'
-          ? 'برقراری ارتباط مستقیم ناموفق بود. مطمئن شوید هر دو گوشی به یک هات‌اسپات متصل هستند و کد میزبان/مهمان را درست وارد کرده‌اید.'
-          : 'Direct hotspot pairing failed. Ensure both phones are on the same Wi-Fi hotspot and retry.',
+          ? 'ساخت کد اتصال هات‌اسپات با خطا مواجه شد. لطفاً مجوز میکروفون را بررسی کنید و دوباره تلاش کنید.'
+          : 'Failed to create hotspot QR code. Check microphone permission and try again.',
       );
     }
-  };
-
-  const handleApplyOfflineCode = async () => {
-    await applyCodeValue(pasteInput);
   };
 
   const hasLanAddress = Boolean(networkInfo && networkInfo.addresses.length > 0);
@@ -241,8 +273,54 @@ export function ConnectionSecurityPanel({
 
   return (
     <div className="flex flex-col gap-4">
-      {/* Device Name + Theme & Pocket Screen Lock */}
+      {/* Personal Profile Photo + Device Name + Theme & Pocket Screen Lock */}
       <section className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 flex flex-col gap-4">
+        <div className="flex items-center gap-3.5">
+          {avatarDataUrl ? (
+            <img
+              src={avatarDataUrl}
+              alt={deviceName}
+              className="w-16 h-16 rounded-full object-cover border-2 border-orange-500 shrink-0"
+            />
+          ) : (
+            <div className="w-16 h-16 rounded-full bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-500 shrink-0">
+              <User className="w-7 h-7" />
+            </div>
+          )}
+          <div className="flex-1 min-w-0 flex flex-col gap-1.5">
+            <span className="text-xs font-bold text-slate-700 dark:text-slate-300">
+              {mobileCopy.avatarTitle}
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => avatarInputRef.current?.click()}
+                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs font-bold flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <Camera className="w-3.5 h-3.5" />
+                <span>{mobileCopy.avatarUploadBtn}</span>
+              </button>
+              {avatarDataUrl ? (
+                <button
+                  type="button"
+                  onClick={() => onChangeAvatar(undefined)}
+                  className="min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-semibold flex items-center gap-1"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>{mobileCopy.avatarRemoveBtn}</span>
+                </button>
+              ) : null}
+            </div>
+            <input
+              ref={avatarInputRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={handleAvatarFile}
+            />
+          </div>
+        </div>
+
         <div className="flex flex-col gap-1.5">
           <label className="text-xs font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
             <Smartphone className="w-4 h-4 text-orange-600" />
@@ -378,11 +456,9 @@ export function ConnectionSecurityPanel({
         <div className="grid grid-cols-2 gap-2.5">
           <button
             type="button"
-            onClick={() => {
-              setOfflineError(null);
-              void onStartOfflineHost();
-            }}
-            className="min-h-[44px] px-3 py-2 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap"
+            disabled={offlineGenerating}
+            onClick={() => void handleStartHostClick()}
+            className="min-h-[44px] px-3 py-2 rounded-xl bg-orange-600 hover:bg-orange-700 disabled:opacity-60 text-white text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap"
           >
             <QrCode className="w-4 h-4" />
             <span>{t.connection.createOfflineHost}</span>
@@ -392,6 +468,7 @@ export function ConnectionSecurityPanel({
             onClick={() => {
               onCloseOfflineDirect();
               setOfflineError(null);
+              void startQrScanner();
             }}
             className="min-h-[44px] px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-900 dark:text-slate-100 text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap"
           >
@@ -400,18 +477,29 @@ export function ConnectionSecurityPanel({
           </button>
         </div>
 
+        {offlineGenerating ? (
+          <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 p-4 text-center text-xs font-semibold text-slate-600 dark:text-slate-300">
+            {mobileCopy.generatingQr}
+          </div>
+        ) : null}
+
         {offlineRole === 'host' && offlineOfferCode ? (
           <div className="flex flex-col items-center gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
             <p className="text-xs text-slate-600 dark:text-slate-300 self-start">{t.connection.step1Host}</p>
             <QrCodeDisplay value={offlineOfferCode} size={220} />
-            <button
-              type="button"
-              onClick={() => void handleCopy('offer', offlineOfferCode)}
-              className="min-h-[40px] px-4 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold flex items-center gap-1.5"
-            >
-              {copiedKey === 'offer' ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
-              <span>{copiedKey === 'offer' ? t.connection.copied : t.connection.copyCodeBtn}</span>
-            </button>
+            <div className="w-full flex items-center gap-2">
+              <code className="flex-1 text-[11px] font-mono bg-slate-50 dark:bg-slate-800 px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 truncate">
+                {offlineOfferCode}
+              </code>
+              <button
+                type="button"
+                onClick={() => void handleCopy('offer', offlineOfferCode)}
+                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold flex items-center gap-1.5 shrink-0"
+              >
+                {copiedKey === 'offer' ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
+                <span>{copiedKey === 'offer' ? t.connection.copied : t.connection.copyCodeBtn}</span>
+              </button>
+            </div>
           </div>
         ) : null}
 
@@ -419,14 +507,19 @@ export function ConnectionSecurityPanel({
           <div className="flex flex-col items-center gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
             <p className="text-xs text-slate-600 dark:text-slate-300 self-start">{t.connection.step2Answer}</p>
             <QrCodeDisplay value={offlineAnswerCode} size={220} />
-            <button
-              type="button"
-              onClick={() => void handleCopy('answer', offlineAnswerCode)}
-              className="min-h-[40px] px-4 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold flex items-center gap-1.5"
-            >
-              {copiedKey === 'answer' ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
-              <span>{copiedKey === 'answer' ? t.connection.copied : t.connection.copyCodeBtn}</span>
-            </button>
+            <div className="w-full flex items-center gap-2">
+              <code className="flex-1 text-[11px] font-mono bg-slate-50 dark:bg-slate-800 px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 truncate">
+                {offlineAnswerCode}
+              </code>
+              <button
+                type="button"
+                onClick={() => void handleCopy('answer', offlineAnswerCode)}
+                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold flex items-center gap-1.5 shrink-0"
+              >
+                {copiedKey === 'answer' ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
+                <span>{copiedKey === 'answer' ? t.connection.copied : t.connection.copyCodeBtn}</span>
+              </button>
+            </div>
           </div>
         ) : null}
 
@@ -465,7 +558,7 @@ export function ConnectionSecurityPanel({
             <button
               type="button"
               disabled={!pasteInput.trim()}
-              onClick={() => void handleApplyOfflineCode()}
+              onClick={() => void applyCodeValue(pasteInput)}
               className="min-h-[44px] px-4 py-2 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 disabled:opacity-40 text-xs font-bold"
             >
               {t.connection.applyCodeBtn}
@@ -493,7 +586,7 @@ export function ConnectionSecurityPanel({
         ) : null}
       </section>
 
-      {/* Industrial Audio & Wind Noise Settings */}
+      {/* Industrial Audio & Wind Noise Settings (with 300% Boost) */}
       <section className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 flex flex-col gap-3">
         <div className="flex items-center gap-2">
           <Volume2 className="w-5 h-5 text-orange-600" />
@@ -527,12 +620,14 @@ export function ConnectionSecurityPanel({
         <div className="flex flex-col gap-1.5 pt-1">
           <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-400">
             <span>{t.security.speakerBoost}</span>
-            <span className="font-mono font-bold">{Math.round(audioSettings.speakerGain * 100)}%</span>
+            <span className="font-mono font-bold text-orange-600">
+              {Math.round(audioSettings.speakerGain * 100)}%
+            </span>
           </div>
           <input
             type="range"
-            min={0.2}
-            max={1}
+            min={0.5}
+            max={3.0}
             step={0.1}
             value={audioSettings.speakerGain}
             onChange={(e) => onUpdateAudioSettings({ speakerGain: Number(e.target.value) })}

@@ -28,58 +28,214 @@ jobs:
           npm install --legacy-peer-deps
           npm run build
 
-      - name: Add Capacitor Android platform and permissions
+      - name: Add Capacitor Android platform and native background/download support
         run: |
           npm install --legacy-peer-deps @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
           npx cap add android
-          node -e "
-            const fs = require('fs');
-            const manifestPath = 'android/app/src/main/AndroidManifest.xml';
-            let xml = fs.readFileSync(manifestPath, 'utf8');
-            const perms = [
-              'android.permission.INTERNET',
-              'android.permission.RECORD_AUDIO',
-              'android.permission.CAMERA',
-              'android.permission.MODIFY_AUDIO_SETTINGS',
-              'android.permission.ACCESS_NETWORK_STATE',
-              'android.permission.ACCESS_WIFI_STATE'
-            ];
-            for (const p of perms) {
-              const tag = '<uses-permission android:name=\"' + p + '\" />';
-              if (!xml.includes(p)) {
-                xml = xml.replace('<application', tag + '\n    <application');
+          node << 'EOF'
+          const fs = require('fs');
+          const manifestPath = 'android/app/src/main/AndroidManifest.xml';
+          let xml = fs.readFileSync(manifestPath, 'utf8');
+          const perms = [
+            'android.permission.INTERNET',
+            'android.permission.RECORD_AUDIO',
+            'android.permission.CAMERA',
+            'android.permission.MODIFY_AUDIO_SETTINGS',
+            'android.permission.ACCESS_NETWORK_STATE',
+            'android.permission.ACCESS_WIFI_STATE',
+            'android.permission.WAKE_LOCK',
+            'android.permission.FOREGROUND_SERVICE',
+            'android.permission.FOREGROUND_SERVICE_MICROPHONE',
+            'android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK',
+            'android.permission.POST_NOTIFICATIONS',
+            'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
+          ];
+          for (const p of perms) {
+            const tag = `<uses-permission android:name="${p}" />`;
+            if (!xml.includes(p)) {
+              xml = xml.replace('<application', tag + '\n    <application');
+            }
+          }
+          if (!xml.includes('KeepAliveService')) {
+            const svc = '<service android:name=".KeepAliveService" android:exported="false" android:foregroundServiceType="mediaPlayback|microphone" />';
+            xml = xml.replace('</application>', '    ' + svc + '\n    </application>');
+          }
+          fs.writeFileSync(manifestPath, xml, 'utf8');
+
+          const pkgDir = 'android/app/src/main/java/com/wavelink/intercom';
+          fs.mkdirSync(pkgDir, { recursive: true });
+
+          const serviceCode = `package com.wavelink.intercom;
+
+          import android.Manifest;
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ServiceInfo;
+          import android.os.Build;
+          import android.os.IBinder;
+          import android.os.PowerManager;
+          import androidx.core.app.NotificationCompat;
+          import androidx.core.content.ContextCompat;
+
+          public class KeepAliveService extends Service {
+            public static volatile boolean isRunning = false;
+            private static final String CHANNEL_ID = "wavelink_bg";
+            private PowerManager.WakeLock wakeLock;
+
+            @Override
+            public int onStartCommand(Intent intent, int flags, int startId) {
+              String ch = intent != null ? intent.getStringExtra("channel") : null;
+              if (ch == null || ch.isEmpty()) ch = "Active";
+              isRunning = true;
+              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                NotificationChannel nc = new NotificationChannel(CHANNEL_ID, "WaveLink Background", NotificationManager.IMPORTANCE_LOW);
+                NotificationManager nm = getSystemService(NotificationManager.class);
+                if (nm != null) nm.createNotificationChannel(nc);
+              }
+              Intent openIntent = new Intent(this, MainActivity.class);
+              PendingIntent pi = PendingIntent.getActivity(this, 0, openIntent, PendingIntent.FLAG_IMMUTABLE);
+              Notification notif = new NotificationCompat.Builder(this, CHANNEL_ID)
+                .setContentTitle("WaveLink · " + ch)
+                .setContentText("Intercom active in background")
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setOngoing(true)
+                .setContentIntent(pi)
+                .build();
+              try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                  boolean hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+                  int types = hasMic ? (ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK | ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) : ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK;
+                  startForeground(101, notif, types);
+                } else {
+                  startForeground(101, notif);
+                }
+              } catch (Exception e) {
+                startForeground(101, notif);
+              }
+              if (wakeLock == null) {
+                PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                if (pm != null) {
+                  wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WaveLink::KeepAlive");
+                  wakeLock.acquire();
+                }
+              }
+              return START_STICKY;
+            }
+
+            @Override
+            public void onDestroy() {
+              isRunning = false;
+              if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+              wakeLock = null;
+              super.onDestroy();
+            }
+
+            @Override
+            public IBinder onBind(Intent intent) { return null; }
+          }
+          `;
+          fs.writeFileSync(pkgDir + '/KeepAliveService.java', serviceCode, 'utf8');
+
+          const mainActivityPath = pkgDir + '/MainActivity.java';
+          if (fs.existsSync(mainActivityPath)) {
+            const javaCode = `package com.wavelink.intercom;
+
+          import android.Manifest;
+          import android.content.ContentValues;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+          import android.webkit.JavascriptInterface;
+          import androidx.core.app.ActivityCompat;
+          import androidx.core.content.ContextCompat;
+          import com.getcapacitor.BridgeActivity;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.OutputStream;
+          import java.util.ArrayList;
+
+          public class MainActivity extends BridgeActivity {
+            @Override
+            public void onCreate(Bundle savedInstanceState) {
+              super.onCreate(savedInstanceState);
+              ArrayList<String> needed = new ArrayList<>();
+              if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) needed.add(Manifest.permission.RECORD_AUDIO);
+              if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) needed.add(Manifest.permission.CAMERA);
+              if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) needed.add(Manifest.permission.POST_NOTIFICATIONS);
+              if (!needed.isEmpty()) ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), 1001);
+              if (getBridge() != null && getBridge().getWebView() != null) {
+                getBridge().getWebView().addJavascriptInterface(new WaveLinkBridge(), "WaveLinkNative");
               }
             }
-            fs.writeFileSync(manifestPath, xml, 'utf8');
 
-            const mainActivityPath = 'android/app/src/main/java/com/wavelink/intercom/MainActivity.java';
-            if (fs.existsSync(mainActivityPath)) {
-              const javaCode = [
-                'package com.wavelink.intercom;',
-                '',
-                'import android.Manifest;',
-                'import android.content.pm.PackageManager;',
-                'import android.os.Bundle;',
-                'import androidx.core.app.ActivityCompat;',
-                'import androidx.core.content.ContextCompat;',
-                'import com.getcapacitor.BridgeActivity;',
-                '',
-                'public class MainActivity extends BridgeActivity {',
-                '  @Override',
-                '  public void onCreate(Bundle savedInstanceState) {',
-                '    super.onCreate(savedInstanceState);',
-                '    String[] perms = new String[]{ Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA };',
-                '    boolean needs = false;',
-                '    for (String p : perms) {',
-                '      if (ContextCompat.checkSelfPermission(this, p) != PackageManager.PERMISSION_GRANTED) needs = true;',
-                '    }',
-                '    if (needs) ActivityCompat.requestPermissions(this, perms, 1001);',
-                '  }',
-                '}',
-              ].join('\n');
-              fs.writeFileSync(mainActivityPath, javaCode, 'utf8');
+            @Override
+            public void onPause() {
+              super.onPause();
+              if (KeepAliveService.isRunning && getBridge() != null && getBridge().getWebView() != null) {
+                getBridge().getWebView().onResume();
+                getBridge().getWebView().resumeTimers();
+              }
             }
-          "
+
+            public class WaveLinkBridge {
+              @JavascriptInterface
+              public void startBackgroundService(String channel) {
+                Intent i = new Intent(MainActivity.this, KeepAliveService.class);
+                i.putExtra("channel", channel);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(i);
+                else startService(i);
+              }
+
+              @JavascriptInterface
+              public void stopBackgroundService() {
+                stopService(new Intent(MainActivity.this, KeepAliveService.class));
+              }
+
+              @JavascriptInterface
+              public boolean saveToDownloads(String dataUrl, String fileName) {
+                try {
+                  int comma = dataUrl.indexOf(',');
+                  if (comma < 0) return false;
+                  String header = dataUrl.substring(0, comma);
+                  String mime = "application/octet-stream";
+                  int colon = header.indexOf(':');
+                  int semi = header.indexOf(';');
+                  if (colon >= 0 && semi > colon) mime = header.substring(colon + 1, semi);
+                  byte[] bytes = Base64.decode(dataUrl.substring(comma + 1), Base64.DEFAULT);
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ContentValues cv = new ContentValues();
+                    cv.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
+                    cv.put(MediaStore.Downloads.MIME_TYPE, mime);
+                    cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/WaveLink");
+                    Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                    if (uri == null) return false;
+                    try (OutputStream os = getContentResolver().openOutputStream(uri)) { os.write(bytes); }
+                    return true;
+                  } else {
+                    File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "WaveLink");
+                    if (!dir.exists()) dir.mkdirs();
+                    File out = new File(dir, fileName);
+                    try (FileOutputStream fos = new FileOutputStream(out)) { fos.write(bytes); }
+                    return true;
+                  }
+                } catch (Exception e) { return false; }
+              }
+            }
+          }
+          `;
+            fs.writeFileSync(mainActivityPath, javaCode, 'utf8');
+          }
+          EOF
           npx cap sync android
 
       - name: Build Debug APK

@@ -2,18 +2,24 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AudioSettings, ChannelMessage, PeerInfo, TransportMode } from '../types/intercom';
 import { decryptPayload, encryptPayload } from '../utils/crypto';
 import {
+  attachRemoteAudioBoost,
   getAudioContext,
   playPttStartCue,
   playRogerBeep,
   playSosAlertSound,
   preferHighQualityOpus,
+  startSilentKeepAliveAudio,
+  stopSilentKeepAliveAudio,
+  type RemoteAudioBoostHandle,
 } from '../utils/audioEngine';
 import { getCustomServerUrl, resolveApiUrl, resolveWsUrl } from '../utils/serverUrl';
 import { decodeCompactSignal, encodeCompactSignal } from '../utils/compactSdp';
 import { deriveChannelTopic, ServerlessMqttSignaling } from '../utils/mqttSignaling';
+import { compressVideoFrameToDataUrl } from '../utils/imageCompress';
 
 interface UseIntercomOptions {
   deviceName: string;
+  avatarDataUrl?: string;
   authToken: string | null;
   audioSettings: AudioSettings;
   onIncomingSos?: (senderName: string) => void;
@@ -24,6 +30,14 @@ interface PendingChunkBuffer {
   parts: string[];
   received: number;
 }
+
+interface SavedSession {
+  channelCode: string;
+  passcode: string;
+  mode: TransportMode;
+}
+
+const SESSION_STORAGE_KEY = 'wavelink_active_session';
 
 const STUN_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -36,13 +50,24 @@ const DATA_CHUNK_SIZE = 16000;
 function isNativeCapacitorOrigin(): boolean {
   if (typeof window === 'undefined') return false;
   if (window.location.protocol === 'capacitor:') return true;
-  // Capacitor Android WebView serves bundled assets on https://localhost (no port)
   if (window.location.hostname === 'localhost' && !window.location.port) return true;
   return false;
 }
 
+function getNativeBridge() {
+  return (
+    window as unknown as {
+      WaveLinkNative?: {
+        startBackgroundService?: (channel: string) => void;
+        stopBackgroundService?: () => void;
+      };
+    }
+  ).WaveLinkNative;
+}
+
 export function useIntercom({
   deviceName,
+  avatarDataUrl,
   authToken,
   audioSettings,
   onIncomingSos,
@@ -61,11 +86,24 @@ export function useIntercom({
   const [spectrum, setSpectrum] = useState<number[]>(new Array(16).fill(4));
   const [receivingFrom, setReceivingFrom] = useState<string | null>(null);
 
+  // Live Video Call state
+  const [isVideoCallActive, setIsVideoCallActive] = useState<boolean>(false);
+  const [callFacingMode, setCallFacingMode] = useState<'environment' | 'user'>('user');
+  const [localVideoStream, setLocalVideoStream] = useState<MediaStream | null>(null);
+  const [remoteVideoStreams, setRemoteVideoStreams] = useState<Record<string, MediaStream>>({});
+  const [remoteVideoFrames, setRemoteVideoFrames] = useState<Record<string, string>>({});
+
   // Offline Zero-Internet Hotspot QR Direct state
   const [offlineRole, setOfflineRole] = useState<'none' | 'host' | 'guest'>('none');
   const [offlineOfferCode, setOfflineOfferCode] = useState<string>('');
   const [offlineAnswerCode, setOfflineAnswerCode] = useState<string>('');
   const [offlineConnected, setOfflineConnected] = useState<boolean>(false);
+  const [offlineGenerating, setOfflineGenerating] = useState<boolean>(false);
+
+  const connectionSeqRef = useRef<number>(0);
+  const shouldStayConnectedRef = useRef<boolean>(false);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const mqttRef = useRef<ServerlessMqttSignaling | null>(null);
@@ -77,14 +115,20 @@ export function useIntercom({
     mode: 'internet',
   });
   const deviceNameRef = useRef<string>(deviceName);
+  const avatarRef = useRef<string | undefined>(avatarDataUrl);
   const audioSettingsRef = useRef<AudioSettings>(audioSettings);
   const isTalkingRef = useRef<boolean>(false);
 
   const localStreamRef = useRef<MediaStream | null>(null);
+  const localVideoStreamRef = useRef<MediaStream | null>(null);
+  const videoFallbackTimerRef = useRef<number | null>(null);
+  const videoFallbackElRef = useRef<HTMLVideoElement | null>(null);
+
   const peerConnectionsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const dataChannelsRef = useRef<Map<string, RTCDataChannel>>(new Map());
   const pendingIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
   const remoteAudiosRef = useRef<Map<string, HTMLAudioElement>>(new Map());
+  const remoteBoostersRef = useRef<Map<string, RemoteAudioBoostHandle>>(new Map());
   const chunkBuffersRef = useRef<Map<string, PendingChunkBuffer>>(new Map());
 
   const offlinePcRef = useRef<RTCPeerConnection | null>(null);
@@ -92,6 +136,7 @@ export function useIntercom({
 
   const pcmProcessorRef = useRef<ScriptProcessorNode | null>(null);
   const pcmSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const pcmAccumRef = useRef<number[]>([]);
   const nextPcmPlayTimeRef = useRef<number>(0);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const spectrumRafRef = useRef<number | null>(null);
@@ -105,7 +150,12 @@ export function useIntercom({
     const enc = await encryptPayload(
       code,
       pass,
-      JSON.stringify({ ...inner, fromPeerId: pid, deviceName: deviceNameRef.current }),
+      JSON.stringify({
+        ...inner,
+        fromPeerId: pid,
+        deviceName: deviceNameRef.current,
+        avatarDataUrl: avatarRef.current,
+      }),
     );
     mqtt.publish(JSON.stringify({ from: pid, iv: enc.iv, ciphertext: enc.ciphertext }));
   }, []);
@@ -125,12 +175,15 @@ export function useIntercom({
 
   useEffect(() => {
     deviceNameRef.current = deviceName;
+    avatarRef.current = avatarDataUrl;
     if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'peer:update', deviceName, mode }));
+      wsRef.current.send(
+        JSON.stringify({ type: 'peer:update', deviceName, avatarDataUrl, mode }),
+      );
     } else if (mqttRef.current) {
       void publishMqttEnvelope({ type: 'presence:ping', mode });
     }
-  }, [deviceName, mode, publishMqttEnvelope]);
+  }, [avatarDataUrl, deviceName, mode, publishMqttEnvelope]);
 
   useEffect(() => {
     audioSettingsRef.current = audioSettings;
@@ -139,10 +192,48 @@ export function useIntercom({
         track.enabled = isTalkingRef.current || audioSettings.openMic;
       }
     }
+    const clampedElVol = Math.min(1, Math.max(0.1, audioSettings.speakerGain));
     for (const audioEl of remoteAudiosRef.current.values()) {
-      audioEl.volume = Math.min(1, Math.max(0.1, audioSettings.speakerGain));
+      audioEl.volume = clampedElVol;
+    }
+    for (const booster of remoteBoostersRef.current.values()) {
+      booster.updateGain(audioSettings.speakerGain);
     }
   }, [audioSettings]);
+
+  const acquireBackgroundProtections = useCallback((channelLabel: string) => {
+    startSilentKeepAliveAudio(channelLabel);
+    try {
+      getNativeBridge()?.startBackgroundService?.(channelLabel);
+    } catch {
+      // Non-native browser
+    }
+    if ('wakeLock' in navigator && !wakeLockRef.current) {
+      void (
+        navigator as unknown as {
+          wakeLock: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
+        }
+      ).wakeLock
+        .request('screen')
+        .then((lock) => {
+          wakeLockRef.current = lock;
+        })
+        .catch(() => {});
+    }
+  }, []);
+
+  const releaseBackgroundProtections = useCallback(() => {
+    stopSilentKeepAliveAudio();
+    try {
+      getNativeBridge()?.stopBackgroundService?.();
+    } catch {
+      // Non-native browser
+    }
+    if (wakeLockRef.current) {
+      void wakeLockRef.current.release().catch(() => {});
+      wakeLockRef.current = null;
+    }
+  }, []);
 
   const stopSpectrumLoop = useCallback(() => {
     if (spectrumRafRef.current !== null) {
@@ -224,18 +315,38 @@ export function useIntercom({
   }, []);
 
   const attachRemoteStream = useCallback((peerId: string, stream: MediaStream) => {
-    let audioEl = remoteAudiosRef.current.get(peerId);
-    if (!audioEl) {
-      audioEl = document.createElement('audio');
-      audioEl.autoplay = true;
-      audioEl.setAttribute('playsinline', 'true');
-      remoteAudiosRef.current.set(peerId, audioEl);
+    if (stream.getAudioTracks().length > 0) {
+      let audioEl = remoteAudiosRef.current.get(peerId);
+      if (!audioEl) {
+        audioEl = document.createElement('audio');
+        audioEl.autoplay = true;
+        audioEl.setAttribute('playsinline', 'true');
+        remoteAudiosRef.current.set(peerId, audioEl);
+      }
+      audioEl.srcObject = stream;
+      audioEl.volume = Math.min(1, Math.max(0.1, audioSettingsRef.current.speakerGain));
+      void audioEl.play().catch(() => {});
+
+      // Attach Web Audio loudness compressor & >100% GainNode booster
+      remoteBoostersRef.current.get(peerId)?.destroy();
+      const booster = attachRemoteAudioBoost(stream, audioSettingsRef.current.speakerGain);
+      if (booster) {
+        remoteBoostersRef.current.set(peerId, booster);
+      }
     }
-    audioEl.srcObject = stream;
-    audioEl.volume = Math.min(1, Math.max(0.1, audioSettingsRef.current.speakerGain));
-    void audioEl.play().catch(() => {
-      // Resumes after gesture
-    });
+
+    if (stream.getVideoTracks().length > 0) {
+      setRemoteVideoStreams((prev) => ({ ...prev, [peerId]: stream }));
+      for (const vt of stream.getVideoTracks()) {
+        vt.onended = () => {
+          setRemoteVideoStreams((prev) => {
+            const next = { ...prev };
+            delete next[peerId];
+            return next;
+          });
+        };
+      }
+    }
   }, []);
 
   const handleIncomingEncryptedPayload = useCallback(
@@ -244,6 +355,7 @@ export function useIntercom({
         id: string;
         fromPeerId: string;
         deviceName: string;
+        avatarDataUrl?: string;
         kind: ChannelMessage['kind'];
         iv: string;
         ciphertext: string;
@@ -259,8 +371,10 @@ export function useIntercom({
         const parsed = JSON.parse(decryptedJson) as {
           text?: string;
           imageDataUrl?: string;
+          videoDataUrl?: string;
           caption?: string;
           statusCode?: string;
+          avatarDataUrl?: string;
         };
 
         const msg: ChannelMessage = {
@@ -268,10 +382,12 @@ export function useIntercom({
           kind: payload.kind,
           senderId: payload.fromPeerId,
           senderName: payload.deviceName,
+          senderAvatar: payload.avatarDataUrl ?? parsed.avatarDataUrl,
           timestamp: payload.timestamp || Date.now(),
           isSelf: false,
           text: parsed.text,
           imageDataUrl: parsed.imageDataUrl,
+          videoDataUrl: parsed.videoDataUrl,
           caption: parsed.caption,
           statusCode: parsed.statusCode,
           encrypted: !payload.iv.startsWith('plain:'),
@@ -324,12 +440,14 @@ export function useIntercom({
                 ciphertext: string;
                 timestamp: number;
                 deviceName?: string;
+                avatarDataUrl?: string;
               };
               void handleIncomingEncryptedPayload(
                 {
                   id: fullPayload.id,
                   fromPeerId: remotePeerId,
                   deviceName: fullPayload.deviceName ?? remoteName,
+                  avatarDataUrl: fullPayload.avatarDataUrl,
                   kind: fullPayload.kind,
                   iv: fullPayload.iv,
                   ciphertext: fullPayload.ciphertext,
@@ -347,6 +465,7 @@ export function useIntercom({
                 id: String(frame.id),
                 fromPeerId: remotePeerId,
                 deviceName: String(frame.deviceName ?? remoteName),
+                avatarDataUrl: typeof frame.avatarDataUrl === 'string' ? frame.avatarDataUrl : undefined,
                 kind: frame.kind as ChannelMessage['kind'],
                 iv: String(frame.iv),
                 ciphertext: String(frame.ciphertext),
@@ -364,6 +483,29 @@ export function useIntercom({
       };
     },
     [handleIncomingEncryptedPayload],
+  );
+
+  const renegotiatePeer = useCallback(
+    async (pc: RTCPeerConnection, remotePeerId: string) => {
+      try {
+        if (pc.signalingState !== 'stable') return;
+        const offer = await pc.createOffer();
+        offer.sdp = preferHighQualityOpus(offer.sdp ?? '');
+        try {
+          await pc.setLocalDescription(offer);
+        } catch {
+          await pc.setLocalDescription();
+        }
+        sendSignal({
+          type: 'rtc:offer',
+          targetPeerId: remotePeerId,
+          payload: pc.localDescription,
+        });
+      } catch {
+        // Ignore transient renegotiation failure
+      }
+    },
+    [sendSignal],
   );
 
   const createPeerConnection = useCallback(
@@ -387,6 +529,12 @@ export function useIntercom({
         pc.addTransceiver('audio', { direction: 'sendrecv' });
       }
 
+      if (localVideoStreamRef.current) {
+        for (const vt of localVideoStreamRef.current.getVideoTracks()) {
+          pc.addTrack(vt, localVideoStreamRef.current);
+        }
+      }
+
       pc.onicecandidate = (e) => {
         if (e.candidate) {
           sendSignal({
@@ -401,6 +549,8 @@ export function useIntercom({
         const [remoteStream] = e.streams;
         if (remoteStream) {
           attachRemoteStream(remotePeerId, remoteStream);
+        } else if (e.track) {
+          attachRemoteStream(remotePeerId, new MediaStream([e.track]));
         }
       };
 
@@ -430,11 +580,15 @@ export function useIntercom({
 
         const offer = await pc.createOffer();
         offer.sdp = preferHighQualityOpus(offer.sdp ?? '');
-        await pc.setLocalDescription(offer);
+        try {
+          await pc.setLocalDescription(offer);
+        } catch {
+          await pc.setLocalDescription();
+        }
         sendSignal({
           type: 'rtc:offer',
           targetPeerId: remotePeerId,
-          payload: pc.localDescription,
+          payload: pc.localDescription ?? offer,
         });
       } else {
         pc.ondatachannel = (e) => {
@@ -470,10 +624,12 @@ export function useIntercom({
       }
 
       const source = ctx.createBufferSource();
+      const compressor = ctx.createDynamicsCompressor();
       const gain = ctx.createGain();
-      gain.gain.value = Math.min(1.5, Math.max(0.1, audioSettingsRef.current.speakerGain));
+      gain.gain.value = Math.min(3.0, Math.max(0.2, audioSettingsRef.current.speakerGain));
       source.buffer = buffer;
-      source.connect(gain);
+      source.connect(compressor);
+      compressor.connect(gain);
       gain.connect(ctx.destination);
 
       const startAt = Math.max(ctx.currentTime + 0.02, nextPcmPlayTimeRef.current);
@@ -508,16 +664,68 @@ export function useIntercom({
     dataChannelsRef.current.delete(leftId);
     pendingIceRef.current.delete(leftId);
     peerLastSeenRef.current.delete(leftId);
+    remoteBoostersRef.current.get(leftId)?.destroy();
+    remoteBoostersRef.current.delete(leftId);
     const audio = remoteAudiosRef.current.get(leftId);
     if (audio) {
       audio.pause();
       audio.srcObject = null;
       remoteAudiosRef.current.delete(leftId);
     }
+    setRemoteVideoStreams((prev) => {
+      if (!(leftId in prev)) return prev;
+      const next = { ...prev };
+      delete next[leftId];
+      return next;
+    });
+    setRemoteVideoFrames((prev) => {
+      if (!(leftId in prev)) return prev;
+      const next = { ...prev };
+      delete next[leftId];
+      return next;
+    });
     setPeers((prev) => prev.filter((p) => p.peerId !== leftId));
   }, []);
 
-  const disconnect = useCallback(() => {
+  const stopLocalVideo = useCallback(async () => {
+    if (videoFallbackTimerRef.current !== null) {
+      clearInterval(videoFallbackTimerRef.current);
+      videoFallbackTimerRef.current = null;
+    }
+    if (videoFallbackElRef.current) {
+      videoFallbackElRef.current.srcObject = null;
+      videoFallbackElRef.current = null;
+    }
+    if (localVideoStreamRef.current) {
+      for (const track of localVideoStreamRef.current.getTracks()) {
+        track.stop();
+      }
+      localVideoStreamRef.current = null;
+    }
+    setLocalVideoStream(null);
+    setIsVideoCallActive(false);
+
+    for (const [remoteId, pc] of peerConnectionsRef.current.entries()) {
+      for (const sender of pc.getSenders()) {
+        if (sender.track?.kind === 'video') {
+          try {
+            pc.removeTrack(sender);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      await renegotiatePeer(pc, remoteId);
+    }
+    sendSignal({ type: 'video:state', active: false });
+  }, [renegotiatePeer, sendSignal]);
+
+  const teardownTransportOnly = useCallback(() => {
+    connectionSeqRef.current += 1;
+    if (reconnectTimerRef.current !== null) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
     if (mqttRef.current && myPeerIdRef.current) {
       void publishMqttEnvelope({ type: 'presence:bye' });
     }
@@ -534,6 +742,7 @@ export function useIntercom({
       pcmSourceRef.current.disconnect();
       pcmSourceRef.current = null;
     }
+    pcmAccumRef.current = [];
     stopSpectrumLoop();
     wsRef.current?.close();
     wsRef.current = null;
@@ -548,11 +757,29 @@ export function useIntercom({
     dataChannelsRef.current.clear();
     pendingIceRef.current.clear();
 
+    for (const booster of remoteBoostersRef.current.values()) {
+      booster.destroy();
+    }
+    remoteBoostersRef.current.clear();
+
     for (const audio of remoteAudiosRef.current.values()) {
       audio.pause();
       audio.srcObject = null;
     }
     remoteAudiosRef.current.clear();
+    setRemoteVideoStreams({});
+    setRemoteVideoFrames({});
+
+    if (videoFallbackTimerRef.current !== null) {
+      clearInterval(videoFallbackTimerRef.current);
+      videoFallbackTimerRef.current = null;
+    }
+    if (localVideoStreamRef.current) {
+      for (const t of localVideoStreamRef.current.getTracks()) t.stop();
+      localVideoStreamRef.current = null;
+    }
+    setLocalVideoStream(null);
+    setIsVideoCallActive(false);
 
     if (localStreamRef.current) {
       for (const t of localStreamRef.current.getTracks()) t.stop();
@@ -566,8 +793,19 @@ export function useIntercom({
     myPeerIdRef.current = null;
     setPeers([]);
     setRttMs(null);
-    setConnectionState('disconnected');
   }, [publishMqttEnvelope, stopSpectrumLoop]);
+
+  const disconnect = useCallback(() => {
+    shouldStayConnectedRef.current = false;
+    try {
+      localStorage.removeItem(SESSION_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    releaseBackgroundProtections();
+    teardownTransportOnly();
+    setConnectionState('disconnected');
+  }, [releaseBackgroundProtections, teardownTransportOnly]);
 
   const handleSignalingMessage = useCallback(
     async (msg: Record<string, unknown>, transport: 'ws-relay' | 'webrtc') => {
@@ -579,20 +817,32 @@ export function useIntercom({
         const fromPeerId = String(msg.fromPeerId);
         const payload = msg.payload as RTCSessionDescriptionInit;
         const pc = await createPeerConnection(fromPeerId, String(msg.deviceName ?? 'Unit'), false);
+
+        // Polite/impolite glare handling for renegotiations (e.g. live video call toggle)
+        const polite = (pid ?? '') > fromPeerId;
+        if (pc.signalingState !== 'stable') {
+          if (!polite) return;
+          await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
+        }
+
         await pc.setRemoteDescription(new RTCSessionDescription(payload));
         const queued = pendingIceRef.current.get(fromPeerId) ?? [];
         for (const c of queued) {
-          await pc.addIceCandidate(new RTCIceCandidate(c));
+          await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
         }
         pendingIceRef.current.delete(fromPeerId);
 
         const answer = await pc.createAnswer();
         answer.sdp = preferHighQualityOpus(answer.sdp ?? '');
-        await pc.setLocalDescription(answer);
+        try {
+          await pc.setLocalDescription(answer);
+        } catch {
+          await pc.setLocalDescription();
+        }
         sendSignal({
           type: 'rtc:answer',
           targetPeerId: fromPeerId,
-          payload: pc.localDescription,
+          payload: pc.localDescription ?? answer,
         });
         return;
       }
@@ -602,11 +852,11 @@ export function useIntercom({
         const fromPeerId = String(msg.fromPeerId);
         const payload = msg.payload as RTCSessionDescriptionInit;
         const pc = peerConnectionsRef.current.get(fromPeerId);
-        if (!pc) return;
+        if (!pc || pc.signalingState !== 'have-local-offer') return;
         await pc.setRemoteDescription(new RTCSessionDescription(payload));
         const queued = pendingIceRef.current.get(fromPeerId) ?? [];
         for (const c of queued) {
-          await pc.addIceCandidate(new RTCIceCandidate(c));
+          await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
         }
         pendingIceRef.current.delete(fromPeerId);
         return;
@@ -638,6 +888,36 @@ export function useIntercom({
         return;
       }
 
+      if (type === 'video:state') {
+        const senderId = String(msg.peerId ?? msg.fromPeerId);
+        const active = Boolean(msg.active);
+        setPeers((prev) => prev.map((p) => (p.peerId === senderId ? { ...p, videoActive: active } : p)));
+        if (!active) {
+          setRemoteVideoStreams((prev) => {
+            if (!(senderId in prev)) return prev;
+            const next = { ...prev };
+            delete next[senderId];
+            return next;
+          });
+          setRemoteVideoFrames((prev) => {
+            if (!(senderId in prev)) return prev;
+            const next = { ...prev };
+            delete next[senderId];
+            return next;
+          });
+        }
+        return;
+      }
+
+      if (type === 'video:frame') {
+        const fromPeerId = String(msg.fromPeerId);
+        const pc = peerConnectionsRef.current.get(fromPeerId);
+        if (!pc || pc.connectionState !== 'connected') {
+          setRemoteVideoFrames((prev) => ({ ...prev, [fromPeerId]: String(msg.data) }));
+        }
+        return;
+      }
+
       if (type === 'audio:pcm') {
         const fromPeerId = String(msg.fromPeerId);
         const pc = peerConnectionsRef.current.get(fromPeerId);
@@ -662,6 +942,7 @@ export function useIntercom({
             id: string;
             fromPeerId: string;
             deviceName: string;
+            avatarDataUrl?: string;
             kind: ChannelMessage['kind'];
             iv: string;
             ciphertext: string;
@@ -675,14 +956,24 @@ export function useIntercom({
   );
 
   const connectServerlessWss = useCallback(
-    async (cleanedCode: string, targetPasscode: string, targetMode: TransportMode): Promise<boolean> => {
+    async (
+      cleanedCode: string,
+      targetPasscode: string,
+      targetMode: TransportMode,
+      seq: number,
+    ): Promise<boolean> => {
       try {
         await ensureLocalMic();
-        const pid = crypto.randomUUID ? crypto.randomUUID() : `wl-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        if (seq !== connectionSeqRef.current) return false;
+
+        const pid = crypto.randomUUID
+          ? crypto.randomUUID()
+          : `wl-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         myPeerIdRef.current = pid;
         setMyPeerId(pid);
 
         const topic = await deriveChannelTopic(cleanedCode, targetPasscode);
+        if (seq !== connectionSeqRef.current) return false;
 
         return await new Promise<boolean>((resolve) => {
           let settled = false;
@@ -690,26 +981,39 @@ export function useIntercom({
             topic,
             clientId: `wl-${pid.slice(0, 12)}-${Math.random().toString(36).slice(2, 6)}`,
             onConnected: () => {
+              if (seq !== connectionSeqRef.current) {
+                client.close();
+                if (!settled) {
+                  settled = true;
+                  resolve(false);
+                }
+                return;
+              }
               if (!settled) {
                 settled = true;
                 resolve(true);
               }
               setConnectionState('connected');
+              setConnectError(null);
+              acquireBackgroundProtections(cleanedCode);
               void publishMqttEnvelope({ type: 'presence:hello', mode: targetMode });
               void publishMqttEnvelope({ type: 'rtt:self', t: performance.now() });
 
+              if (pingIntervalRef.current) clearInterval(pingIntervalRef.current);
               pingIntervalRef.current = window.setInterval(() => {
+                if (seq !== connectionSeqRef.current) return;
                 void publishMqttEnvelope({ type: 'presence:ping', mode: targetMode });
                 void publishMqttEnvelope({ type: 'rtt:self', t: performance.now() });
                 const now = Date.now();
                 for (const [remoteId, lastSeen] of peerLastSeenRef.current.entries()) {
-                  if (now - lastSeen > 16_000) {
+                  if (now - lastSeen > 18_000) {
                     cleanupPeer(remoteId);
                   }
                 }
               }, 5000);
             },
             onMessage: async (rawEnvelope) => {
+              if (seq !== connectionSeqRef.current) return;
               let env: { from?: string; iv?: string; ciphertext?: string };
               try {
                 env = JSON.parse(rawEnvelope) as { from?: string; iv?: string; ciphertext?: string };
@@ -741,6 +1045,7 @@ export function useIntercom({
               const remoteId = String(inner.fromPeerId ?? env.from ?? '');
               if (!remoteId) return;
               const remoteName = String(inner.deviceName ?? 'Unit');
+              const remoteAvatar = typeof inner.avatarDataUrl === 'string' ? inner.avatarDataUrl : undefined;
               const remoteMode = inner.mode === 'hotspot' ? 'hotspot' : 'internet';
               peerLastSeenRef.current.set(remoteId, Date.now());
 
@@ -750,7 +1055,14 @@ export function useIntercom({
                   const existing = prev.find((p) => p.peerId === remoteId);
                   if (existing) {
                     return prev.map((p) =>
-                      p.peerId === remoteId ? { ...p, deviceName: remoteName, mode: remoteMode } : p,
+                      p.peerId === remoteId
+                        ? {
+                            ...p,
+                            deviceName: remoteName,
+                            avatarDataUrl: remoteAvatar ?? p.avatarDataUrl,
+                            mode: remoteMode,
+                          }
+                        : p,
                     );
                   }
                   isNew = true;
@@ -759,10 +1071,11 @@ export function useIntercom({
                     {
                       peerId: remoteId,
                       deviceName: remoteName,
+                      avatarDataUrl: remoteAvatar,
                       mode: remoteMode,
                       talking: false,
-                      status: 'standby',
                       joinedAt: Date.now(),
+                      status: 'standby',
                       iceType: 'connecting',
                     },
                   ];
@@ -786,6 +1099,7 @@ export function useIntercom({
               await handleSignalingMessage(inner, 'ws-relay');
             },
             onError: () => {
+              if (seq !== connectionSeqRef.current) return;
               if (!settled) {
                 settled = true;
                 setConnectError('GENERIC');
@@ -799,27 +1113,43 @@ export function useIntercom({
           client.connect();
         });
       } catch {
-        setConnectError('GENERIC');
-        setConnectionState('disconnected');
+        if (seq === connectionSeqRef.current) {
+          setConnectError('GENERIC');
+          setConnectionState('disconnected');
+        }
         return false;
       }
     },
-    [cleanupPeer, createPeerConnection, ensureLocalMic, handleSignalingMessage, publishMqttEnvelope],
+    [
+      acquireBackgroundProtections,
+      cleanupPeer,
+      createPeerConnection,
+      ensureLocalMic,
+      handleSignalingMessage,
+      publishMqttEnvelope,
+    ],
   );
+
+  const connectRef = useRef<
+    ((code: string, pass: string, targetMode: TransportMode) => Promise<boolean>) | null
+  >(null);
 
   const connect = useCallback(
     async (targetChannelCode: string, targetPasscode: string, targetMode: TransportMode) => {
-      disconnect();
+      teardownTransportOnly();
+      const seq = connectionSeqRef.current;
       setConnectError(null);
       setConnectionState('connecting');
 
       const cleanedCode = targetChannelCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
       if (cleanedCode.length < 2) {
+        shouldStayConnectedRef.current = false;
         setConnectionState('disconnected');
         setConnectError('INVALID_CHANNEL');
         return false;
       }
       if (targetPasscode.length < 4 || targetPasscode.length > 64) {
+        shouldStayConnectedRef.current = false;
         setConnectionState('disconnected');
         setConnectError('INVALID_PASSCODE');
         return false;
@@ -829,10 +1159,23 @@ export function useIntercom({
       setChannelCode(cleanedCode);
       setPasscode(targetPasscode);
       setMode(targetMode);
+      shouldStayConnectedRef.current = true;
+      try {
+        localStorage.setItem(
+          SESSION_STORAGE_KEY,
+          JSON.stringify({ channelCode: cleanedCode, passcode: targetPasscode, mode: targetMode } satisfies SavedSession),
+        );
+      } catch {
+        // ignore
+      }
 
       const hasCustomServer = Boolean(getCustomServerUrl());
       if (isNativeCapacitorOrigin() && !hasCustomServer) {
-        return connectServerlessWss(cleanedCode, targetPasscode, targetMode);
+        const ok = await connectServerlessWss(cleanedCode, targetPasscode, targetMode, seq);
+        if (!ok && seq === connectionSeqRef.current) {
+          shouldStayConnectedRef.current = false;
+        }
+        return ok;
       }
 
       try {
@@ -846,9 +1189,12 @@ export function useIntercom({
             channelCode: cleanedCode,
             passcode: targetPasscode,
             deviceName: deviceNameRef.current,
+            avatarDataUrl: avatarRef.current,
             mode: targetMode,
           }),
         });
+
+        if (seq !== connectionSeqRef.current) return false;
 
         const data = (await res.json()) as {
           error?: string;
@@ -858,9 +1204,14 @@ export function useIntercom({
         };
 
         if (!res.ok || !data.roomToken) {
-          // If backend returned 404 (static host), fall back to serverless encrypted WSS
           if (res.status === 404 && !hasCustomServer) {
-            return connectServerlessWss(cleanedCode, targetPasscode, targetMode);
+            return connectServerlessWss(cleanedCode, targetPasscode, targetMode, seq);
+          }
+          shouldStayConnectedRef.current = false;
+          try {
+            localStorage.removeItem(SESSION_STORAGE_KEY);
+          } catch {
+            // ignore
           }
           setConnectionState('disconnected');
           setConnectError(data.error ?? 'GENERIC');
@@ -868,12 +1219,20 @@ export function useIntercom({
         }
 
         await ensureLocalMic();
+        if (seq !== connectionSeqRef.current) return false;
 
         const ws = new WebSocket(resolveWsUrl(`/ws?token=${encodeURIComponent(data.roomToken)}`));
         wsRef.current = ws;
 
         ws.onopen = () => {
+          if (seq !== connectionSeqRef.current) {
+            ws.close();
+            return;
+          }
           setConnectionState('connected');
+          setConnectError(null);
+          acquireBackgroundProtections(cleanedCode);
+          if (pingIntervalRef.current) clearInterval(pingIntervalRef.current);
           pingIntervalRef.current = window.setInterval(() => {
             if (ws.readyState === WebSocket.OPEN) {
               ws.send(JSON.stringify({ type: 'ping', t: performance.now() }));
@@ -883,6 +1242,7 @@ export function useIntercom({
         };
 
         ws.onmessage = async (event) => {
+          if (seq !== connectionSeqRef.current) return;
           let msg: Record<string, unknown>;
           try {
             msg = JSON.parse(String(event.data)) as Record<string, unknown>;
@@ -940,19 +1300,36 @@ export function useIntercom({
         };
 
         ws.onclose = () => {
-          setConnectionState('disconnected');
+          if (seq !== connectionSeqRef.current) return;
+          if (shouldStayConnectedRef.current) {
+            setConnectionState('connecting');
+            if (reconnectTimerRef.current === null) {
+              reconnectTimerRef.current = window.setTimeout(() => {
+                reconnectTimerRef.current = null;
+                if (shouldStayConnectedRef.current && connectRef.current) {
+                  const { code, pass, mode: m } = channelRef.current;
+                  void connectRef.current(code, pass, m);
+                }
+              }, 2000);
+            }
+          } else {
+            setConnectionState('disconnected');
+          }
         };
 
         ws.onerror = () => {
-          setConnectError('GENERIC');
-          setConnectionState('disconnected');
+          if (seq !== connectionSeqRef.current) return;
+          if (!shouldStayConnectedRef.current) {
+            setConnectError('GENERIC');
+            setConnectionState('disconnected');
+          }
         };
 
         return true;
       } catch {
-        // If custom server is not set and fetch fails, automatically use encrypted serverless WSS
+        if (seq !== connectionSeqRef.current) return false;
         if (!hasCustomServer) {
-          return connectServerlessWss(cleanedCode, targetPasscode, targetMode);
+          return connectServerlessWss(cleanedCode, targetPasscode, targetMode, seq);
         }
         setConnectError('GENERIC');
         setConnectionState('disconnected');
@@ -960,15 +1337,174 @@ export function useIntercom({
       }
     },
     [
+      acquireBackgroundProtections,
       authToken,
       cleanupPeer,
       connectServerlessWss,
       createPeerConnection,
-      disconnect,
       ensureLocalMic,
       handleSignalingMessage,
+      teardownTransportOnly,
     ],
   );
+
+  useEffect(() => {
+    connectRef.current = connect;
+  }, [connect]);
+
+  // Auto-restore active channel session on mount unless user explicitly disconnected
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(SESSION_STORAGE_KEY);
+      if (raw) {
+        const saved = JSON.parse(raw) as Partial<SavedSession>;
+        if (saved.channelCode && saved.passcode && saved.mode) {
+          setChannelCode(saved.channelCode);
+          setPasscode(saved.passcode);
+          setMode(saved.mode);
+          void connectRef.current?.(saved.channelCode, saved.passcode, saved.mode);
+        }
+      }
+    } catch {
+      // Ignore invalid saved session
+    }
+  }, []);
+
+  // Background resume / visibility handler: keep audio + socket alive until Disconnect is clicked
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && shouldStayConnectedRef.current) {
+        try {
+          const ctx = getAudioContext();
+          if (ctx.state === 'suspended') void ctx.resume();
+        } catch {
+          // ignore
+        }
+        acquireBackgroundProtections(channelRef.current.code);
+        if (mqttRef.current) {
+          mqttRef.current.ensureConnected();
+        } else if (wsRef.current && wsRef.current.readyState !== WebSocket.OPEN && wsRef.current.readyState !== WebSocket.CONNECTING) {
+          const { code, pass, mode: m } = channelRef.current;
+          void connectRef.current?.(code, pass, m);
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('online', onVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('online', onVisibility);
+    };
+  }, [acquireBackgroundProtections]);
+
+  const toggleVideoCall = useCallback(async () => {
+    if (isVideoCallActive) {
+      await stopLocalVideo();
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: callFacingMode },
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+        },
+        audio: false,
+      });
+      localVideoStreamRef.current = stream;
+      setLocalVideoStream(stream);
+      setIsVideoCallActive(true);
+
+      const videoTrack = stream.getVideoTracks()[0];
+      if (videoTrack) {
+        for (const [remoteId, pc] of peerConnectionsRef.current.entries()) {
+          const existingVideoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
+          if (existingVideoSender) {
+            await existingVideoSender.replaceTrack(videoTrack);
+          } else {
+            pc.addTrack(videoTrack, stream);
+            await renegotiatePeer(pc, remoteId);
+          }
+        }
+        if (offlinePcRef.current) {
+          const pc = offlinePcRef.current;
+          const existing = pc.getSenders().find((s) => s.track?.kind === 'video');
+          if (existing) {
+            await existing.replaceTrack(videoTrack);
+          } else {
+            pc.addTrack(videoTrack, stream);
+          }
+        }
+      }
+
+      sendSignal({ type: 'video:state', active: true });
+
+      // Fallback encrypted low-FPS frame relay when symmetric CGNAT blocks WebRTC P2P
+      const previewEl = document.createElement('video');
+      previewEl.muted = true;
+      previewEl.playsInline = true;
+      previewEl.srcObject = stream;
+      void previewEl.play().catch(() => {});
+      videoFallbackElRef.current = previewEl;
+
+      videoFallbackTimerRef.current = window.setInterval(async () => {
+        if (!localVideoStreamRef.current) return;
+        const anyWithoutP2P =
+          peers.length > 0 &&
+          Array.from(peerConnectionsRef.current.values()).some((pc) => pc.connectionState !== 'connected');
+        if (!anyWithoutP2P) return;
+        try {
+          if (previewEl.readyState >= 2) {
+            const frameUrl = await compressVideoFrameToDataUrl(previewEl, 320, 0.45);
+            sendSignal({ type: 'video:frame', data: frameUrl });
+          }
+        } catch {
+          // ignore frame capture error
+        }
+      }, 380);
+    } catch {
+      setMicError('CAM_DENIED');
+    }
+  }, [callFacingMode, isVideoCallActive, peers.length, renegotiatePeer, sendSignal, stopLocalVideo]);
+
+  const flipCallCamera = useCallback(async () => {
+    const nextFacing = callFacingMode === 'user' ? 'environment' : 'user';
+    setCallFacingMode(nextFacing);
+    if (!isVideoCallActive) return;
+
+    try {
+      const nextStream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: nextFacing },
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+        },
+        audio: false,
+      });
+      const newTrack = nextStream.getVideoTracks()[0];
+      if (!newTrack) return;
+
+      for (const oldTrack of localVideoStreamRef.current?.getTracks() ?? []) {
+        oldTrack.stop();
+      }
+      localVideoStreamRef.current = nextStream;
+      setLocalVideoStream(nextStream);
+      if (videoFallbackElRef.current) {
+        videoFallbackElRef.current.srcObject = nextStream;
+        void videoFallbackElRef.current.play().catch(() => {});
+      }
+
+      for (const pc of peerConnectionsRef.current.values()) {
+        const sender = pc.getSenders().find((s) => s.track?.kind === 'video');
+        if (sender) {
+          await sender.replaceTrack(newTrack);
+        }
+      }
+    } catch {
+      // Ignore flip error
+    }
+  }, [callFacingMode, isVideoCallActive]);
 
   const startTalking = useCallback(async () => {
     const stream = await ensureLocalMic();
@@ -995,7 +1531,7 @@ export function useIntercom({
       Array.from(peerConnectionsRef.current.values()).some((pc) => pc.connectionState !== 'connected');
     const hasSignaling = wsRef.current?.readyState === WebSocket.OPEN || Boolean(mqttRef.current);
 
-    if (anyWithoutP2P && hasSignaling) {
+    if (anyWithoutP2P && hasSignaling && !pcmProcessorRef.current) {
       try {
         const ctx = getAudioContext();
         if (ctx.state === 'suspended') {
@@ -1005,9 +1541,10 @@ export function useIntercom({
         const processor = ctx.createScriptProcessor(4096, 1, 1);
         const targetRate = 16000;
         const ratio = Math.max(1, ctx.sampleRate / targetRate);
+        pcmAccumRef.current = [];
 
         processor.onaudioprocess = (ev) => {
-          if (!isTalkingRef.current) return;
+          if (!isTalkingRef.current && !audioSettingsRef.current.openMic) return;
           const stillMissingP2P = Array.from(peerConnectionsRef.current.values()).some(
             (pc) => pc.connectionState !== 'connected',
           );
@@ -1015,21 +1552,24 @@ export function useIntercom({
 
           const input = ev.inputBuffer.getChannelData(0);
           const outLen = Math.floor(input.length / ratio);
-          if (outLen <= 0) return;
-
-          const int16 = new Int16Array(outLen);
           for (let i = 0; i < outLen; i++) {
             const sample = Math.max(-1, Math.min(1, input[Math.floor(i * ratio)] ?? 0));
-            int16[i] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
+            pcmAccumRef.current.push(sample < 0 ? sample * 0x8000 : sample * 0x7fff);
           }
-          const bytes = new Uint8Array(int16.buffer);
-          let bin = '';
-          for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-          sendSignal({
-            type: 'audio:pcm',
-            rate: targetRate,
-            data: btoa(bin),
-          });
+
+          // Batch ~240ms (~3840 samples) per packet so MQTT/WS never floods on mobile
+          if (pcmAccumRef.current.length >= 3840) {
+            const int16 = new Int16Array(pcmAccumRef.current);
+            pcmAccumRef.current = [];
+            const bytes = new Uint8Array(int16.buffer);
+            let bin = '';
+            for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+            sendSignal({
+              type: 'audio:pcm',
+              rate: targetRate,
+              data: btoa(bin),
+            });
+          }
         };
 
         const silentGain = ctx.createGain();
@@ -1061,16 +1601,16 @@ export function useIntercom({
     }
     if (!audioSettingsRef.current.openMic) {
       stopSpectrumLoop();
-    }
-
-    if (pcmProcessorRef.current) {
-      pcmProcessorRef.current.disconnect();
-      pcmProcessorRef.current.onaudioprocess = null;
-      pcmProcessorRef.current = null;
-    }
-    if (pcmSourceRef.current) {
-      pcmSourceRef.current.disconnect();
-      pcmSourceRef.current = null;
+      if (pcmProcessorRef.current) {
+        pcmProcessorRef.current.disconnect();
+        pcmProcessorRef.current.onaudioprocess = null;
+        pcmProcessorRef.current = null;
+      }
+      if (pcmSourceRef.current) {
+        pcmSourceRef.current.disconnect();
+        pcmSourceRef.current = null;
+      }
+      pcmAccumRef.current = [];
     }
 
     sendSignal({ type: 'ptt:state', talking: false, peerId: myPeerIdRef.current });
@@ -1081,11 +1621,24 @@ export function useIntercom({
     }
   }, [sendSignal, stopSpectrumLoop]);
 
+  // When Open Mic / Phone Call mode turns ON/OFF while connected, activate/stop mic & fallback stream cleanly
+  useEffect(() => {
+    const isLinkReady = connectionState === 'connected' || offlineConnected;
+    if (!isLinkReady) return;
+    if (audioSettings.openMic) {
+      void startTalking();
+    } else if (isTalkingRef.current) {
+      stopTalking();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [audioSettings.openMic, connectionState, offlineConnected]);
+
   const sendMessage = useCallback(
     async (payload: {
       kind: ChannelMessage['kind'];
       text?: string;
       imageDataUrl?: string;
+      videoDataUrl?: string;
       caption?: string;
       statusCode?: string;
     }) => {
@@ -1095,8 +1648,10 @@ export function useIntercom({
       const plaintext = JSON.stringify({
         text: payload.text,
         imageDataUrl: payload.imageDataUrl,
+        videoDataUrl: payload.videoDataUrl,
         caption: payload.caption,
         statusCode: payload.statusCode,
+        avatarDataUrl: avatarRef.current,
       });
 
       const encrypted = await encryptPayload(code || 'OFFLINE', pass || 'HOTSPOT', plaintext);
@@ -1108,6 +1663,7 @@ export function useIntercom({
           id,
           kind: payload.kind,
           deviceName: deviceNameRef.current,
+          avatarDataUrl: avatarRef.current,
           iv: encrypted.iv,
           ciphertext: encrypted.ciphertext,
           timestamp,
@@ -1163,10 +1719,12 @@ export function useIntercom({
         kind: payload.kind,
         senderId: myPeerIdRef.current ?? 'self',
         senderName: deviceNameRef.current,
+        senderAvatar: avatarRef.current,
         timestamp,
         isSelf: true,
         text: payload.text,
         imageDataUrl: payload.imageDataUrl,
+        videoDataUrl: payload.videoDataUrl,
         caption: payload.caption,
         statusCode: payload.statusCode,
         encrypted: encrypted.aes,
@@ -1189,78 +1747,58 @@ export function useIntercom({
     setOfflineOfferCode('');
     setOfflineAnswerCode('');
     setOfflineConnected(false);
+    setOfflineGenerating(false);
   }, []);
 
-  const waitForIceGathering = (pc: RTCPeerConnection, timeoutMs = 2200): Promise<void> => {
+  const waitForIceGathering = (pc: RTCPeerConnection, maxWaitMs = 1500): Promise<void> => {
     if (pc.iceGatheringState === 'complete') return Promise.resolve();
     return new Promise((resolve) => {
-      const timer = setTimeout(resolve, timeoutMs);
-      const handler = () => {
+      let fastTimer: number | null = null;
+      const maxTimer = window.setTimeout(() => {
+        cleanup();
+        resolve();
+      }, maxWaitMs);
+
+      const onCandidate = (ev: RTCPeerConnectionIceEvent) => {
+        if (!ev.candidate) {
+          cleanup();
+          resolve();
+        } else if (ev.candidate.candidate.includes(' typ host ') && fastTimer === null) {
+          // Once a local host UDP/TCP candidate is gathered, finish shortly so QR renders fast
+          fastTimer = window.setTimeout(() => {
+            cleanup();
+            resolve();
+          }, 350);
+        }
+      };
+
+      const onState = () => {
         if (pc.iceGatheringState === 'complete') {
-          clearTimeout(timer);
-          pc.removeEventListener('icegatheringstatechange', handler);
+          cleanup();
           resolve();
         }
       };
-      pc.addEventListener('icegatheringstatechange', handler);
+
+      function cleanup() {
+        clearTimeout(maxTimer);
+        if (fastTimer !== null) clearTimeout(fastTimer);
+        pc.removeEventListener('icecandidate', onCandidate);
+        pc.removeEventListener('icegatheringstatechange', onState);
+      }
+
+      pc.addEventListener('icecandidate', onCandidate);
+      pc.addEventListener('icegatheringstatechange', onState);
     });
   };
 
   const startOfflineHost = useCallback(async () => {
     closeOfflineDirect();
     setOfflineRole('host');
+    setOfflineGenerating(true);
     setMode('hotspot');
     channelRef.current = { code: 'HOTSPOT-QR', pass: passcode || 'HOTSPOT', mode: 'hotspot' };
 
-    const pc = new RTCPeerConnection({ iceServers: [] });
-    offlinePcRef.current = pc;
-
-    const stream = await ensureLocalMic();
-    if (stream && stream.getAudioTracks().length > 0) {
-      for (const track of stream.getAudioTracks()) pc.addTrack(track, stream);
-    } else {
-      pc.addTransceiver('audio', { direction: 'sendrecv' });
-    }
-    pc.ontrack = (e) => {
-      if (e.streams[0]) attachRemoteStream('offline-peer', e.streams[0]);
-    };
-    pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'connected') setOfflineConnected(true);
-      if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-        setOfflineConnected(false);
-      }
-    };
-
-    const dc = pc.createDataChannel('wavelink-data', { ordered: true });
-    offlineDcRef.current = dc;
-    dc.onopen = () => setOfflineConnected(true);
-    dc.onclose = () => setOfflineConnected(false);
-    wireDataChannel(dc, 'offline-peer', 'Hotspot Peer', 'hotspot-qr');
-
-    const offer = await pc.createOffer();
-    offer.sdp = preferHighQualityOpus(offer.sdp ?? '');
-    await pc.setLocalDescription(offer);
-    await waitForIceGathering(pc);
-
-    const encoded = await encodeCompactSignal({
-      t: 'offer',
-      n: deviceNameRef.current,
-      sdp: pc.localDescription ?? offer,
-    });
-    setOfflineOfferCode(encoded);
-    return encoded;
-  }, [attachRemoteStream, closeOfflineDirect, ensureLocalMic, passcode, wireDataChannel]);
-
-  const joinOfflineHost = useCallback(
-    async (offerCode: string) => {
-      closeOfflineDirect();
-      setOfflineRole('guest');
-      setMode('hotspot');
-      channelRef.current = { code: 'HOTSPOT-QR', pass: passcode || 'HOTSPOT', mode: 'hotspot' };
-
-      const parsed = await decodeCompactSignal(offerCode);
-      if (parsed.t !== 'offer' || !parsed.sdp) throw new Error('INVALID_OFFER');
-
+    try {
       const pc = new RTCPeerConnection({ iceServers: [] });
       offlinePcRef.current = pc;
 
@@ -1271,36 +1809,113 @@ export function useIntercom({
         pc.addTransceiver('audio', { direction: 'sendrecv' });
       }
       pc.ontrack = (e) => {
-        if (e.streams[0]) attachRemoteStream('offline-host', e.streams[0]);
+        if (e.streams[0]) attachRemoteStream('offline-peer', e.streams[0]);
       };
       pc.onconnectionstatechange = () => {
-        if (pc.connectionState === 'connected') setOfflineConnected(true);
+        if (pc.connectionState === 'connected') {
+          setOfflineConnected(true);
+          acquireBackgroundProtections('HOTSPOT-QR');
+        }
         if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.connectionState === 'closed') {
           setOfflineConnected(false);
         }
       };
-      pc.ondatachannel = (e) => {
-        offlineDcRef.current = e.channel;
-        e.channel.onopen = () => setOfflineConnected(true);
-        e.channel.onclose = () => setOfflineConnected(false);
-        wireDataChannel(e.channel, 'offline-host', parsed.n || 'Host', 'hotspot-qr');
-      };
 
-      await pc.setRemoteDescription(new RTCSessionDescription(parsed.sdp));
-      const answer = await pc.createAnswer();
-      answer.sdp = preferHighQualityOpus(answer.sdp ?? '');
-      await pc.setLocalDescription(answer);
+      const dc = pc.createDataChannel('wavelink-data', { ordered: true });
+      offlineDcRef.current = dc;
+      dc.onopen = () => {
+        setOfflineConnected(true);
+        acquireBackgroundProtections('HOTSPOT-QR');
+      };
+      dc.onclose = () => setOfflineConnected(false);
+      wireDataChannel(dc, 'offline-peer', 'Hotspot Peer', 'hotspot-qr');
+
+      const offer = await pc.createOffer();
+      const tunedSdp = preferHighQualityOpus(offer.sdp ?? '');
+      try {
+        await pc.setLocalDescription({ type: offer.type, sdp: tunedSdp });
+      } catch {
+        await pc.setLocalDescription(offer);
+      }
       await waitForIceGathering(pc);
 
       const encoded = await encodeCompactSignal({
-        t: 'answer',
+        t: 'offer',
         n: deviceNameRef.current,
-        sdp: pc.localDescription ?? answer,
+        sdp: pc.localDescription ?? offer,
       });
-      setOfflineAnswerCode(encoded);
+      setOfflineOfferCode(encoded);
       return encoded;
+    } finally {
+      setOfflineGenerating(false);
+    }
+  }, [acquireBackgroundProtections, attachRemoteStream, closeOfflineDirect, ensureLocalMic, passcode, wireDataChannel]);
+
+  const joinOfflineHost = useCallback(
+    async (offerCode: string) => {
+      closeOfflineDirect();
+      setOfflineRole('guest');
+      setOfflineGenerating(true);
+      setMode('hotspot');
+      channelRef.current = { code: 'HOTSPOT-QR', pass: passcode || 'HOTSPOT', mode: 'hotspot' };
+
+      try {
+        const parsed = await decodeCompactSignal(offerCode);
+        if (parsed.t !== 'offer' || !parsed.sdp) throw new Error('INVALID_OFFER');
+
+        const pc = new RTCPeerConnection({ iceServers: [] });
+        offlinePcRef.current = pc;
+
+        const stream = await ensureLocalMic();
+        if (stream && stream.getAudioTracks().length > 0) {
+          for (const track of stream.getAudioTracks()) pc.addTrack(track, stream);
+        } else {
+          pc.addTransceiver('audio', { direction: 'sendrecv' });
+        }
+        pc.ontrack = (e) => {
+          if (e.streams[0]) attachRemoteStream('offline-host', e.streams[0]);
+        };
+        pc.onconnectionstatechange = () => {
+          if (pc.connectionState === 'connected') {
+            setOfflineConnected(true);
+            acquireBackgroundProtections('HOTSPOT-QR');
+          }
+          if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+            setOfflineConnected(false);
+          }
+        };
+        pc.ondatachannel = (e) => {
+          offlineDcRef.current = e.channel;
+          e.channel.onopen = () => {
+            setOfflineConnected(true);
+            acquireBackgroundProtections('HOTSPOT-QR');
+          };
+          e.channel.onclose = () => setOfflineConnected(false);
+          wireDataChannel(e.channel, 'offline-host', parsed.n || 'Host', 'hotspot-qr');
+        };
+
+        await pc.setRemoteDescription(new RTCSessionDescription(parsed.sdp));
+        const answer = await pc.createAnswer();
+        const tunedSdp = preferHighQualityOpus(answer.sdp ?? '');
+        try {
+          await pc.setLocalDescription({ type: answer.type, sdp: tunedSdp });
+        } catch {
+          await pc.setLocalDescription(answer);
+        }
+        await waitForIceGathering(pc);
+
+        const encoded = await encodeCompactSignal({
+          t: 'answer',
+          n: deviceNameRef.current,
+          sdp: pc.localDescription ?? answer,
+        });
+        setOfflineAnswerCode(encoded);
+        return encoded;
+      } finally {
+        setOfflineGenerating(false);
+      }
     },
-    [attachRemoteStream, closeOfflineDirect, ensureLocalMic, passcode, wireDataChannel],
+    [acquireBackgroundProtections, attachRemoteStream, closeOfflineDirect, ensureLocalMic, passcode, wireDataChannel],
   );
 
   const completeOfflineHost = useCallback(async (answerCode: string) => {
@@ -1313,10 +1928,10 @@ export function useIntercom({
 
   useEffect(() => {
     return () => {
-      disconnect();
+      teardownTransportOnly();
       closeOfflineDirect();
     };
-  }, [closeOfflineDirect, disconnect]);
+  }, [closeOfflineDirect, teardownTransportOnly]);
 
   return {
     mode,
@@ -1340,11 +1955,20 @@ export function useIntercom({
     startTalking,
     stopTalking,
     sendMessage,
+    // Video call
+    isVideoCallActive,
+    callFacingMode,
+    localVideoStream,
+    remoteVideoStreams,
+    remoteVideoFrames,
+    toggleVideoCall,
+    flipCallCamera,
     // Offline hotspot direct QR
     offlineRole,
     offlineOfferCode,
     offlineAnswerCode,
     offlineConnected,
+    offlineGenerating,
     startOfflineHost,
     joinOfflineHost,
     completeOfflineHost,

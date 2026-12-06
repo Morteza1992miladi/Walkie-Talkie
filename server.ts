@@ -41,6 +41,7 @@ interface RoomTicketPayload {
   peerId: string;
   channelCode: string;
   deviceName: string;
+  avatarDataUrl?: string;
   mode: 'internet' | 'hotspot';
   userId?: string;
   exp: number;
@@ -50,8 +51,10 @@ interface ConnectedPeer {
   peerId: string;
   channelCode: string;
   deviceName: string;
+  avatarDataUrl?: string;
   mode: 'internet' | 'hotspot';
   talking: boolean;
+  videoActive: boolean;
   status: string;
   joinedAt: number;
   ws: WebSocket;
@@ -185,6 +188,13 @@ function getBearerToken(req: express.Request): string | null {
   return authHeader.slice(7).trim();
 }
 
+function sanitizeAvatar(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('data:image/') || trimmed.length > 65_000) return undefined;
+  return trimmed;
+}
+
 const rooms = new Map<string, Map<string, ConnectedPeer>>();
 
 function getRoomPeersSummary(channelCode: string) {
@@ -193,8 +203,10 @@ function getRoomPeersSummary(channelCode: string) {
   return Array.from(room.values()).map((p) => ({
     peerId: p.peerId,
     deviceName: p.deviceName,
+    avatarDataUrl: p.avatarDataUrl,
     mode: p.mode,
     talking: p.talking,
+    videoActive: p.videoActive,
     status: p.status,
     joinedAt: p.joinedAt,
   }));
@@ -215,7 +227,7 @@ function broadcastToRoom(channelCode: string, payload: unknown, excludePeerId?: 
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '4mb' }));
+  app.use(express.json({ limit: '16mb' }));
 
   const ALLOWED_NATIVE_ORIGINS = new Set([
     'https://localhost',
@@ -406,6 +418,7 @@ async function startServer() {
     const mode = req.body?.mode === 'hotspot' ? 'hotspot' : 'internet';
     const action = req.body?.action === 'create' || req.body?.action === 'join' ? req.body.action : 'auto';
     const deviceName = sanitizeDeviceName(req.body?.deviceName, 'Field-Unit');
+    const avatarDataUrl = sanitizeAvatar(req.body?.avatarDataUrl);
 
     if (channelCode.length < 2) {
       res.status(400).json({ error: 'INVALID_CHANNEL' });
@@ -459,6 +472,7 @@ async function startServer() {
       peerId,
       channelCode,
       deviceName,
+      avatarDataUrl,
       mode,
       userId: authUser?.id,
       exp: Date.now() + 24 * 60 * 60 * 1000,
@@ -474,7 +488,7 @@ async function startServer() {
   });
 
   const httpServer = http.createServer(app);
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 12 * 1024 * 1024 });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 20 * 1024 * 1024 });
 
   httpServer.on('upgrade', (request, socket, head) => {
     const reqUrl = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
@@ -497,7 +511,7 @@ async function startServer() {
   });
 
   wss.on('connection', (ws: WebSocket, ticket: RoomTicketPayload) => {
-    const { peerId, channelCode, deviceName, mode } = ticket;
+    const { peerId, channelCode, deviceName, avatarDataUrl, mode } = ticket;
 
     let room = rooms.get(channelCode);
     if (!room) {
@@ -509,8 +523,10 @@ async function startServer() {
       peerId,
       channelCode,
       deviceName,
+      avatarDataUrl,
       mode,
       talking: false,
+      videoActive: false,
       status: 'standby',
       joinedAt: Date.now(),
       ws,
@@ -519,7 +535,6 @@ async function startServer() {
 
     room.set(peerId, peer);
 
-    // Send initial authoritative room snapshot to joining peer
     ws.send(
       JSON.stringify({
         type: 'room:init',
@@ -529,7 +544,6 @@ async function startServer() {
       }),
     );
 
-    // Notify other peers in same channel
     broadcastToRoom(
       channelCode,
       {
@@ -537,8 +551,10 @@ async function startServer() {
         peer: {
           peerId: peer.peerId,
           deviceName: peer.deviceName,
+          avatarDataUrl: peer.avatarDataUrl,
           mode: peer.mode,
           talking: peer.talking,
+          videoActive: peer.videoActive,
           status: peer.status,
           joinedAt: peer.joinedAt,
         },
@@ -596,6 +612,37 @@ async function startServer() {
         return;
       }
 
+      if (type === 'video:state') {
+        peer.videoActive = Boolean(msg.active);
+        broadcastToRoom(
+          channelCode,
+          {
+            type: 'video:state',
+            peerId,
+            fromPeerId: peerId,
+            deviceName: peer.deviceName,
+            active: peer.videoActive,
+          },
+          peerId,
+        );
+        return;
+      }
+
+      if (type === 'video:frame') {
+        if (typeof msg.data !== 'string' || msg.data.length > 256 * 1024) return;
+        broadcastToRoom(
+          channelCode,
+          {
+            type: 'video:frame',
+            fromPeerId: peerId,
+            deviceName: peer.deviceName,
+            data: msg.data,
+          },
+          peerId,
+        );
+        return;
+      }
+
       if (type === 'audio:pcm') {
         if (typeof msg.data !== 'string' || msg.data.length > 256 * 1024) return;
         broadcastToRoom(
@@ -631,7 +678,7 @@ async function startServer() {
 
       if (type === 'msg:encrypted') {
         if (typeof msg.ciphertext !== 'string' || typeof msg.iv !== 'string') return;
-        if (msg.ciphertext.length > 8 * 1024 * 1024) return;
+        if (msg.ciphertext.length > 16 * 1024 * 1024) return;
         broadcastToRoom(
           channelCode,
           {
@@ -639,6 +686,7 @@ async function startServer() {
             id: typeof msg.id === 'string' ? msg.id : crypto.randomUUID(),
             fromPeerId: peerId,
             deviceName: peer.deviceName,
+            avatarDataUrl: peer.avatarDataUrl,
             kind: typeof msg.kind === 'string' ? msg.kind : 'text',
             iv: msg.iv,
             ciphertext: msg.ciphertext,
@@ -653,6 +701,9 @@ async function startServer() {
         if (typeof msg.deviceName === 'string') {
           peer.deviceName = sanitizeDeviceName(msg.deviceName, peer.deviceName);
         }
+        if ('avatarDataUrl' in msg) {
+          peer.avatarDataUrl = sanitizeAvatar(msg.avatarDataUrl);
+        }
         if (msg.mode === 'internet' || msg.mode === 'hotspot') {
           peer.mode = msg.mode;
         }
@@ -666,8 +717,10 @@ async function startServer() {
             peer: {
               peerId: peer.peerId,
               deviceName: peer.deviceName,
+              avatarDataUrl: peer.avatarDataUrl,
               mode: peer.mode,
               talking: peer.talking,
+              videoActive: peer.videoActive,
               status: peer.status,
               joinedAt: peer.joinedAt,
             },

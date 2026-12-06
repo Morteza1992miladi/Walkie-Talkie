@@ -7,6 +7,7 @@ import {
   Shield,
   ShieldAlert,
   Unlock,
+  User,
   X,
 } from 'lucide-react';
 import type { AppTab, AudioSettings, AuthUser, LanguageCode } from './types/intercom';
@@ -34,14 +35,25 @@ export default function App() {
   const [deviceName, setDeviceName] = useState<string>(() => {
     return localStorage.getItem('wavelink_device') || 'دکل ۱ - تکنسین';
   });
+  const [avatarDataUrl, setAvatarDataUrl] = useState<string | undefined>(() => {
+    return localStorage.getItem('wavelink_avatar') || undefined;
+  });
 
-  const [audioSettings, setAudioSettings] = useState<AudioSettings>({
-    noiseSuppression: true,
-    echoCancellation: true,
-    autoGainControl: true,
-    rogerBeep: true,
-    speakerGain: 0.9,
-    openMic: false,
+  const [audioSettings, setAudioSettings] = useState<AudioSettings>(() => {
+    try {
+      const saved = localStorage.getItem('wavelink_audio');
+      if (saved) return JSON.parse(saved) as AudioSettings;
+    } catch {
+      // ignore
+    }
+    return {
+      noiseSuppression: true,
+      echoCancellation: true,
+      autoGainControl: true,
+      rogerBeep: true,
+      speakerGain: 1.6,
+      openMic: false,
+    };
   });
 
   // Bearer token kept strictly in React memory (never localStorage)
@@ -70,6 +82,14 @@ export default function App() {
     }
   }, [isDark]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem('wavelink_audio', JSON.stringify(audioSettings));
+    } catch {
+      // ignore
+    }
+  }, [audioSettings]);
+
   const handleDeviceNameChange = (name: string) => {
     setDeviceName(name);
     localStorage.setItem('wavelink_device', name);
@@ -85,8 +105,22 @@ export default function App() {
     }
   };
 
+  const handleAvatarChange = (nextUrl: string | undefined) => {
+    setAvatarDataUrl(nextUrl);
+    try {
+      if (nextUrl) {
+        localStorage.setItem('wavelink_avatar', nextUrl);
+      } else {
+        localStorage.removeItem('wavelink_avatar');
+      }
+    } catch {
+      // ignore storage quota
+    }
+  };
+
   const intercom = useIntercom({
     deviceName,
+    avatarDataUrl,
     authToken,
     audioSettings,
     onIncomingSos: (senderName) => {
@@ -141,11 +175,25 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
-      {/* Top Bar Contract: Brand wordmark — Desktop nav links — 1 Primary action */}
-      <header className="sticky top-0 z-30 h-[52px] bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 px-4 lg:px-8 flex items-center justify-between gap-8">
-        <span className="text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0">
-          {t.brand}
-        </span>
+      {/* Top Bar Contract: Brand wordmark — Desktop nav links — Primary action */}
+      <header className="sticky top-0 z-30 h-[52px] bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 px-4 lg:px-8 flex items-center justify-between gap-4">
+        <div className="flex items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setActiveTab('security')}
+            className="w-8 h-8 rounded-full overflow-hidden bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center shrink-0"
+            aria-label={mobileCopy.avatarTitle}
+          >
+            {avatarDataUrl ? (
+              <img src={avatarDataUrl} alt={deviceName} className="w-full h-full object-cover" />
+            ) : (
+              <User className="w-4 h-4 text-slate-500" />
+            )}
+          </button>
+          <span className="text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0">
+            {t.brand}
+          </span>
+        </div>
 
         <nav className="hidden lg:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-400">
           {navItems.map((item) => (
@@ -206,7 +254,6 @@ export default function App() {
 
       {/* Main Content Area */}
       <main className="flex-1 w-full max-w-7xl mx-auto px-4 lg:px-8 pt-4 pb-24 lg:pb-8">
-        {/* Desktop 2-Column Command View when on Radio or Media, single focused pane on Security/Language */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Primary Column */}
           <div
@@ -226,6 +273,7 @@ export default function App() {
                 channelCode={intercom.channelCode}
                 passcode={intercom.passcode}
                 deviceName={deviceName}
+                avatarDataUrl={avatarDataUrl}
                 peers={intercom.peers}
                 rttMs={intercom.rttMs}
                 isTalking={intercom.isTalking}
@@ -235,6 +283,12 @@ export default function App() {
                 receivingFrom={intercom.receivingFrom}
                 audioSettings={audioSettings}
                 offlineConnected={intercom.offlineConnected}
+                isVideoCallActive={intercom.isVideoCallActive}
+                localVideoStream={intercom.localVideoStream}
+                remoteVideoStreams={intercom.remoteVideoStreams}
+                remoteVideoFrames={intercom.remoteVideoFrames}
+                onToggleVideoCall={intercom.toggleVideoCall}
+                onFlipCallCamera={intercom.flipCallCamera}
                 onToggleOpenMic={() =>
                   setAudioSettings((prev) => ({ ...prev, openMic: !prev.openMic }))
                 }
@@ -259,10 +313,14 @@ export default function App() {
             {activeTab === 'media' ? (
               <CameraMediaPanel
                 t={t}
+                mobileCopy={mobileCopy}
                 isConnected={isLinkReady}
                 messages={intercom.messages}
                 onSendPhoto={async (imageDataUrl, caption) => {
                   await intercom.sendMessage({ kind: 'photo', imageDataUrl, caption });
+                }}
+                onSendVideo={async (videoDataUrl, caption) => {
+                  await intercom.sendMessage({ kind: 'video', videoDataUrl, caption });
                 }}
                 onSendText={async (text) => {
                   await intercom.sendMessage({ kind: 'text', text });
@@ -277,6 +335,8 @@ export default function App() {
                 mode={intercom.mode}
                 deviceName={deviceName}
                 onChangeDeviceName={handleDeviceNameChange}
+                avatarDataUrl={avatarDataUrl}
+                onChangeAvatar={handleAvatarChange}
                 audioSettings={audioSettings}
                 onUpdateAudioSettings={(patch) =>
                   setAudioSettings((prev) => ({ ...prev, ...patch }))
@@ -298,6 +358,7 @@ export default function App() {
                 offlineOfferCode={intercom.offlineOfferCode}
                 offlineAnswerCode={intercom.offlineAnswerCode}
                 offlineConnected={intercom.offlineConnected}
+                offlineGenerating={intercom.offlineGenerating}
                 onStartOfflineHost={intercom.startOfflineHost}
                 onJoinOfflineHost={intercom.joinOfflineHost}
                 onCompleteOfflineHost={intercom.completeOfflineHost}
@@ -314,16 +375,20 @@ export default function App() {
             ) : null}
           </div>
 
-          {/* Desktop Companion Column: Camera & Encrypted Feed visible alongside Radio */}
+          {/* Desktop Companion Column */}
           {activeTab === 'radio' || activeTab === 'media' ? (
             <div className="hidden lg:block lg:col-span-6">
               {activeTab === 'radio' ? (
                 <CameraMediaPanel
                   t={t}
+                  mobileCopy={mobileCopy}
                   isConnected={isLinkReady}
                   messages={intercom.messages}
                   onSendPhoto={async (imageDataUrl, caption) => {
                     await intercom.sendMessage({ kind: 'photo', imageDataUrl, caption });
+                  }}
+                  onSendVideo={async (videoDataUrl, caption) => {
+                    await intercom.sendMessage({ kind: 'video', videoDataUrl, caption });
                   }}
                   onSendText={async (text) => {
                     await intercom.sendMessage({ kind: 'text', text });
@@ -336,6 +401,8 @@ export default function App() {
                   mode={intercom.mode}
                   deviceName={deviceName}
                   onChangeDeviceName={handleDeviceNameChange}
+                  avatarDataUrl={avatarDataUrl}
+                  onChangeAvatar={handleAvatarChange}
                   audioSettings={audioSettings}
                   onUpdateAudioSettings={(patch) =>
                     setAudioSettings((prev) => ({ ...prev, ...patch }))
@@ -357,6 +424,7 @@ export default function App() {
                   offlineOfferCode={intercom.offlineOfferCode}
                   offlineAnswerCode={intercom.offlineAnswerCode}
                   offlineConnected={intercom.offlineConnected}
+                  offlineGenerating={intercom.offlineGenerating}
                   onStartOfflineHost={intercom.startOfflineHost}
                   onJoinOfflineHost={intercom.joinOfflineHost}
                   onCompleteOfflineHost={intercom.completeOfflineHost}
@@ -368,7 +436,7 @@ export default function App() {
         </div>
       </main>
 
-      {/* Mobile Fixed Bottom Tab Bar (Thumb-Zone Anchor, total sticky height 52 + 64 = 116px < 15%) */}
+      {/* Mobile Fixed Bottom Tab Bar */}
       <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 pb-safe">
         <div className="grid grid-cols-4 items-center h-16">
           {navItems.map((item) => {
