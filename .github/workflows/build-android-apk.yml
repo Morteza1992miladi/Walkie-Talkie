@@ -71,6 +71,9 @@ jobs:
             const svc = '<service android:name=".KeepAliveService" android:exported="false" android:stopWithTask="false" android:foregroundServiceType="mediaPlayback|microphone" />';
             xml = xml.replace('</application>', '    ' + svc + '\n    </application>');
           }
+          if (!xml.includes('usesCleartextTraffic')) {
+            xml = xml.replace('<application', '<application android:usesCleartextTraffic="true"');
+          }
           fs.writeFileSync(manifestPath, xml, 'utf8');
 
           const pkgDir = 'android/app/src/main/java/com/wavelink/intercom';
@@ -1111,8 +1114,73 @@ jobs:
           EOF
           npx cap sync android
 
+      - name: Configure persistent APK signing and auto-increment versionCode
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/app/wavelink-debug.p12
+          elif [ -f ".github/signing/wavelink-debug.p12" ]; then
+            cp .github/signing/wavelink-debug.p12 android/app/wavelink-debug.p12
+          fi
+
+          node << 'EOF'
+          const fs = require('fs');
+          const runNum = Math.max(1, Number(process.env.GITHUB_RUN_NUMBER || '1'));
+          const nextVersionCode = 100 + runNum;
+          const nextVersionName = `1.0.${runNum}`;
+
+          const gradlePath = fs.existsSync('android/app/build.gradle')
+            ? 'android/app/build.gradle'
+            : 'android/app/build.gradle.kts';
+          let gradle = fs.readFileSync(gradlePath, 'utf8');
+
+          if (gradlePath.endsWith('.kts')) {
+            gradle = gradle.replace(/versionCode\s*=\s*\d+/, `versionCode = ${nextVersionCode}`);
+            gradle = gradle.replace(/versionName\s*=\s*"[^"]+"/, `versionName = "${nextVersionName}"`);
+          } else {
+            gradle = gradle.replace(/versionCode\s+\d+/, `versionCode ${nextVersionCode}`);
+            gradle = gradle.replace(/versionName\s+"[^"]+"/, `versionName "${nextVersionName}"`);
+
+            if (fs.existsSync('android/app/wavelink-debug.p12') && !gradle.includes('wavelink-debug.p12')) {
+              const signingBlock = [
+                '    signingConfigs {',
+                '        debug {',
+                '            storeFile file("wavelink-debug.p12")',
+                '            storeType "PKCS12"',
+                '            storePassword System.getenv("ANDROID_KEYSTORE_PASS") ?: "android"',
+                '            keyAlias System.getenv("ANDROID_KEY_ALIAS") ?: "androiddebugkey"',
+                '            keyPassword System.getenv("ANDROID_KEY_PASS") ?: "android"',
+                '        }',
+                '    }',
+                '    buildTypes {',
+              ].join('\n');
+              gradle = gradle.replace(/buildTypes\s*\{/, signingBlock);
+              if (!/buildTypes\s*\{[\s\S]*?\bdebug\s*\{/.test(gradle)) {
+                gradle = gradle.replace(
+                  /buildTypes\s*\{/,
+                  'buildTypes {\n        debug {\n            signingConfig signingConfigs.debug\n        }',
+                );
+              }
+            }
+          }
+          fs.writeFileSync(gradlePath, gradle, 'utf8');
+          console.log(`Configured ${gradlePath}: versionCode=${nextVersionCode}, versionName=${nextVersionName}`);
+          EOF
+          mkdir -p "$HOME/.android"
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] && [ -f "android/app/wavelink-debug.p12" ]; then
+            cp android/app/wavelink-debug.p12 "$HOME/.android/debug.keystore"
+          fi
+
       - name: Build Debug APK
         working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug

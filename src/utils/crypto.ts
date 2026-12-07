@@ -1,3 +1,5 @@
+import { normalizeChannelCodeInput, normalizePasscodeInput } from './normalizeInput';
+
 const derivedKeyCache = new Map<string, Promise<CryptoKey>>();
 
 function toBase64(bytes: Uint8Array): string {
@@ -24,7 +26,9 @@ export function isSubtleCryptoAvailable(): boolean {
 }
 
 async function deriveAesKey(channelCode: string, passcode: string): Promise<CryptoKey> {
-  const cacheKey = `${channelCode}\u0000${passcode}`;
+  const normCode = normalizeChannelCodeInput(channelCode) || channelCode.trim().toUpperCase();
+  const normPass = normalizePasscodeInput(passcode);
+  const cacheKey = `${normCode}\u0000${normPass}`;
   const cached = derivedKeyCache.get(cacheKey);
   if (cached) return cached;
 
@@ -32,7 +36,7 @@ async function deriveAesKey(channelCode: string, passcode: string): Promise<Cryp
     const enc = new TextEncoder();
     const baseKey = await globalThis.crypto.subtle.importKey(
       'raw',
-      enc.encode(`${channelCode}:${passcode}`),
+      enc.encode(`${normCode}:${normPass}`),
       'PBKDF2',
       false,
       ['deriveKey'],
@@ -40,7 +44,7 @@ async function deriveAesKey(channelCode: string, passcode: string): Promise<Cryp
     return globalThis.crypto.subtle.deriveKey(
       {
         name: 'PBKDF2',
-        salt: enc.encode(`wavelink-e2ee-${channelCode}`),
+        salt: enc.encode(`wavelink-e2ee-${normCode}`),
         iterations: 60000,
         hash: 'SHA-256',
       },
@@ -75,10 +79,12 @@ export async function encryptPayload(
   passcode: string,
   plaintext: string,
 ): Promise<{ iv: string; ciphertext: string; aes: boolean }> {
+  const normCode = normalizeChannelCodeInput(channelCode) || channelCode.trim().toUpperCase();
+  const normPass = normalizePasscodeInput(passcode);
   const rawBytes = new TextEncoder().encode(plaintext);
 
-  if (isSubtleCryptoAvailable() && passcode.length >= 4) {
-    const key = await deriveAesKey(channelCode, passcode);
+  if (isSubtleCryptoAvailable() && normPass.length >= 4) {
+    const key = await deriveAesKey(normCode, normPass);
     const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
     const encrypted = await globalThis.crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, rawBytes);
     return {
@@ -89,7 +95,7 @@ export async function encryptPayload(
   }
 
   const nonce = String(Date.now());
-  const obfuscated = fallbackXor(rawBytes, `${channelCode}:${passcode}:${nonce}`);
+  const obfuscated = fallbackXor(rawBytes, `${normCode}:${normPass}:${nonce}`);
   return {
     iv: `plain:${nonce}`,
     ciphertext: toBase64(obfuscated),
@@ -104,15 +110,17 @@ export async function decryptPayload(
   ciphertext: string,
 ): Promise<string | null> {
   try {
+    const normCode = normalizeChannelCodeInput(channelCode) || channelCode.trim().toUpperCase();
+    const normPass = normalizePasscodeInput(passcode);
     const cipherBytes = fromBase64(ciphertext);
     if (iv.startsWith('plain:')) {
       const nonce = iv.slice(6);
-      const restored = fallbackXor(cipherBytes, `${channelCode}:${passcode}:${nonce}`);
+      const restored = fallbackXor(cipherBytes, `${normCode}:${normPass}:${nonce}`);
       return new TextDecoder().decode(restored);
     }
 
     if (!isSubtleCryptoAvailable()) return null;
-    const key = await deriveAesKey(channelCode, passcode);
+    const key = await deriveAesKey(normCode, normPass);
     const ivBytes = new Uint8Array(fromBase64(iv));
     const decrypted = await globalThis.crypto.subtle.decrypt(
       { name: 'AES-GCM', iv: ivBytes },

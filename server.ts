@@ -172,9 +172,15 @@ function getClientIp(req: express.Request): string {
   return req.socket.remoteAddress ?? 'unknown';
 }
 
+function normalizeDigits(raw: string): string {
+  return raw
+    .replace(/[\u06F0-\u06F9]/g, (ch) => String(ch.charCodeAt(0) - 0x06f0))
+    .replace(/[\u0660-\u0669]/g, (ch) => String(ch.charCodeAt(0) - 0x0660));
+}
+
 function sanitizeChannelCode(raw: unknown): string {
   if (typeof raw !== 'string') return '';
-  return raw.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32);
+  return normalizeDigits(raw).trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32);
 }
 
 function sanitizeDeviceName(raw: unknown, fallback = 'Unit-01'): string {
@@ -206,6 +212,8 @@ interface RadarDirectoryEntry {
   channelHint?: string;
   ws: WebSocket;
   lastSeen: number;
+  isAlive: boolean;
+  missedPings: number;
 }
 
 const radarPeers = new Map<string, RadarDirectoryEntry>();
@@ -445,7 +453,7 @@ async function startServer() {
     }
 
     const channelCode = sanitizeChannelCode(req.body?.channelCode);
-    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+    const passcode = typeof req.body?.passcode === 'string' ? normalizeDigits(req.body.passcode).trim() : '';
     const mode = req.body?.mode === 'hotspot' ? 'hotspot' : 'internet';
     const action = req.body?.action === 'create' || req.body?.action === 'join' ? req.body.action : 'auto';
     const deviceName = sanitizeDeviceName(req.body?.deviceName, 'Field-Unit');
@@ -562,11 +570,29 @@ async function startServer() {
       mode: initialMode,
       ws,
       lastSeen: Date.now(),
+      isAlive: true,
+      missedPings: 0,
     };
+    const previous = radarPeers.get(radarId);
+    if (previous && previous.ws !== ws) {
+      try {
+        previous.ws.close();
+      } catch {
+        // ignore
+      }
+    }
     radarPeers.set(radarId, entry);
     broadcastRadarDirectory();
 
+    ws.on('pong', () => {
+      entry.isAlive = true;
+      entry.missedPings = 0;
+      entry.lastSeen = Date.now();
+    });
+
     ws.on('message', (raw) => {
+      entry.isAlive = true;
+      entry.missedPings = 0;
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
@@ -926,6 +952,14 @@ async function startServer() {
       }
     }
     for (const entry of radarPeers.values()) {
+      if (!entry.isAlive) {
+        entry.missedPings += 1;
+        if (entry.missedPings >= 3) {
+          entry.ws.terminate();
+          continue;
+        }
+      }
+      entry.isAlive = false;
       if (entry.ws.readyState === WebSocket.OPEN) {
         try {
           entry.ws.ping();

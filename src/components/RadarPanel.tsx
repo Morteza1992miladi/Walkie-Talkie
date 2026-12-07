@@ -23,6 +23,7 @@ import type { RadarPeer, TransportMode, TrustedContact } from '../types/intercom
 import type { TranslationDict } from '../i18n/translations';
 import type { MobileCopy } from '../i18n/mobileCopy';
 import { QrCodeDisplay } from './QrCodeDisplay';
+import { normalizeAsciiDigits, normalizeChannelCodeInput, normalizePasscodeInput } from '../utils/normalizeInput';
 
 interface RadarPanelProps {
   t: TranslationDict;
@@ -270,15 +271,14 @@ export function RadarPanel({
     e.preventDefault();
     if (!selectedPeer) return;
     setLocalPairError(null);
-    const ch = (selectedChannel || selectedPeer.channelHint || channelCode || 'TOWER-01')
-      .trim()
-      .toUpperCase();
-    if (pairPasscode.trim().length < 4) {
+    const ch = normalizeChannelCodeInput(selectedChannel || selectedPeer.channelHint || channelCode || 'TOWER-01');
+    const cleanPass = normalizePasscodeInput(pairPasscode);
+    if (cleanPass.length < 4) {
       setLocalPairError(t.errors.INVALID_PASSCODE);
       return;
     }
     const targetMode = selectedPeer.source === 'lan-udp' ? 'hotspot' : selectedPeer.mode || mode;
-    const ok = await onConnect(ch, pairPasscode.trim(), targetMode);
+    const ok = await onConnect(ch, cleanPass, targetMode);
     if (ok) {
       setSelectedPeer(null);
     }
@@ -458,7 +458,7 @@ export function RadarPanel({
             <input
               type="text"
               value={selectedChannel}
-              onChange={(e) => setSelectedChannel(e.target.value.toUpperCase())}
+              onChange={(e) => setSelectedChannel(normalizeAsciiDigits(e.target.value).toUpperCase())}
               placeholder={t.connection.channelPlaceholder}
               required
               className="sm:w-32 min-h-[42px] px-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono text-xs font-bold text-slate-900 dark:text-slate-100"
@@ -470,7 +470,7 @@ export function RadarPanel({
                 value={pairPasscode}
                 onChange={(e) => {
                   setLocalPairError(null);
-                  setPairPasscode(e.target.value);
+                  setPairPasscode(normalizeAsciiDigits(e.target.value));
                 }}
                 placeholder={t.connection.passcodePlaceholder}
                 required

@@ -30,7 +30,12 @@ import {
 } from '../utils/audioEngine';
 import { getCustomServerUrl, resolveApiUrl, resolveWsUrl } from '../utils/serverUrl';
 import { decodeCompactSignal, encodeCompactSignal } from '../utils/compactSdp';
-import { deriveChannelTopic, ServerlessMqttSignaling } from '../utils/mqttSignaling';
+import {
+  deriveChannelTopic,
+  ensureOnlineRelayConnected,
+  ServerlessMqttSignaling,
+} from '../utils/mqttSignaling';
+import { normalizeChannelCodeInput, normalizePasscodeInput } from '../utils/normalizeInput';
 import {
   arrayBufferToBase64,
   base64ToUint8Array,
@@ -178,6 +183,7 @@ function isNativeCapacitorOrigin(): boolean {
   if (typeof window === 'undefined') return false;
   if (window.location.protocol === 'capacitor:') return true;
   if (window.location.hostname === 'localhost' && !window.location.port) return true;
+  if (Boolean((window as unknown as { WaveLinkNative?: unknown }).WaveLinkNative)) return true;
   return false;
 }
 
@@ -501,8 +507,10 @@ export function useIntercom({
     mode?: TransportMode;
   }) => {
     if (!ring.fromRadarId || ring.fromRadarId === myRadarId || !ring.channelCode) return;
+    const ringKey = ring.id || `${ring.fromRadarId}:${ring.channelCode}`;
+    if (!rememberSignalId(`ring:${ringKey}`)) return;
     const invite: IncomingCallInvite = {
-      id: ring.id || `ring-${Date.now()}`,
+      id: ringKey,
       fromRadarId: ring.fromRadarId,
       fromName: ring.fromName || 'Partner',
       fromAvatar: ring.fromAvatar,
@@ -525,7 +533,7 @@ export function useIntercom({
     } catch {
       // ignore notification errors
     }
-  }, [myRadarId]);
+  }, [myRadarId, rememberSignalId]);
 
   const publishMqttEnvelope = useCallback(async (inner: Record<string, unknown>) => {
     const mqtt = mqttRef.current;
@@ -605,6 +613,7 @@ export function useIntercom({
     if (targetPeerId) {
       return peerSourceRef.current.get(targetPeerId) === 'mqtt';
     }
+    if (peerSourceRef.current.size === 0) return true;
     for (const src of peerSourceRef.current.values()) {
       if (src === 'mqtt') return true;
     }
@@ -849,7 +858,8 @@ export function useIntercom({
     }
 
     if (!hasCustomServer) {
-      // Global Radar topic + Personal Call Inbox topic over WSS MQTT (cross-connects APK + Web/PWA browsers globally)
+      const lastPingBackRef = new Map<string, number>();
+      // Global Radar topic + Personal Call Inbox topic over Multi-Broker WSS MQTT (cross-connects APK + Web/PWA browsers globally)
       const radarMqtt = new ServerlessMqttSignaling({
         topic: 'wavelink/v2/global-radar',
         clientId: `wlr-${myRadarId.slice(0, 12)}`,
@@ -861,13 +871,17 @@ export function useIntercom({
               deviceName: deviceNameRef.current,
               mode,
               channelHint: channelRef.current.code,
+              wantReply: true,
+              t: Date.now(),
             }),
           );
         },
         onMessage: (raw) => {
           try {
             const p = JSON.parse(raw) as Record<string, unknown>;
-            if (p.type === 'PRESENCE' && typeof p.radarId === 'string') {
+            if (p.type === 'PRESENCE' && typeof p.radarId === 'string' && p.radarId !== myRadarId) {
+              const existing = radarMapRef.current.get(p.radarId);
+              const wasUnknownOrStale = !existing || Date.now() - existing.lastSeen > 8000;
               mergeRadarPeer({
                 radarId: p.radarId,
                 deviceName: String(p.deviceName || 'WaveLink Unit'),
@@ -877,6 +891,22 @@ export function useIntercom({
                 online: true,
                 lastSeen: Date.now(),
               });
+              const now = Date.now();
+              const lastReply = lastPingBackRef.get(p.radarId) ?? 0;
+              if ((p.wantReply === true || wasUnknownOrStale) && now - lastReply > 1500) {
+                lastPingBackRef.set(p.radarId, now);
+                radarMqtt.publish(
+                  JSON.stringify({
+                    type: 'PRESENCE',
+                    radarId: myRadarId,
+                    deviceName: deviceNameRef.current,
+                    mode,
+                    channelHint: channelRef.current.code,
+                    wantReply: false,
+                    t: now,
+                  }),
+                );
+              }
             }
           } catch {
             // ignore
@@ -914,6 +944,8 @@ export function useIntercom({
         deviceName: deviceNameRef.current,
         mode,
         channelHint: channelRef.current.code,
+        wantReply: activeSweep,
+        t: Date.now(),
       });
       try {
         if (activeSweep && getNativeBridge()?.scanLanRadar) {
@@ -924,19 +956,17 @@ export function useIntercom({
       } catch {
         // non-native
       }
-      if (radarMqttRef.current?.isOpen()) {
-        radarMqttRef.current.publish(payload);
-      }
+      radarMqttRef.current?.publish(payload);
     };
 
-    // Immediate sweep on mount / mode switch so Radar discovers Hotspot/LAN peers right away
-    emitPresenceScan(mode === 'hotspot');
+    // Immediate sweep on mount / mode switch so Radar discovers online & Hotspot/LAN peers right away
+    emitPresenceScan(true);
 
     const heartbeat = window.setInterval(() => {
       emitPresenceScan(false);
 
-      // Prune peers unseen for > 25s
-      const cutoff = Date.now() - 25_000;
+      // Prune peers unseen for > 35s
+      const cutoff = Date.now() - 35_000;
       let changed = false;
       for (const [k, v] of radarMapRef.current.entries()) {
         if (v.lastSeen < cutoff && v.source !== 'ws-radar') {
@@ -960,12 +990,15 @@ export function useIntercom({
   }, [handleIncomingRing, mergeRadarPeer, mode, myRadarId]);
 
   const rescanRadar = useCallback(() => {
+    ensureOnlineRelayConnected();
     const payload = JSON.stringify({
       type: 'PRESENCE',
       radarId: myRadarId,
       deviceName: deviceNameRef.current,
       mode,
       channelHint: channelRef.current.code,
+      wantReply: true,
+      t: Date.now(),
     });
     try {
       if (getNativeBridge()?.scanLanRadar) {
@@ -976,9 +1009,20 @@ export function useIntercom({
     } catch {
       // non-native
     }
-    if (radarMqttRef.current?.isOpen()) {
-      radarMqttRef.current.publish(payload);
-    }
+    radarMqttRef.current?.publish(payload);
+    window.setTimeout(() => {
+      radarMqttRef.current?.publish(
+        JSON.stringify({
+          type: 'PRESENCE',
+          radarId: myRadarId,
+          deviceName: deviceNameRef.current,
+          mode,
+          channelHint: channelRef.current.code,
+          wantReply: true,
+          t: Date.now(),
+        }),
+      );
+    }, 650);
     if (radarWsRef.current?.readyState === WebSocket.OPEN) {
       radarWsRef.current.send(
         JSON.stringify({
@@ -1004,12 +1048,14 @@ export function useIntercom({
       const targetPass = target.passcode || channelRef.current.pass || '';
       const targetMode = target.mode || mode;
 
+      const ringId = `ring-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
       // 1. Broadcast over Android LAN UDP if native
       try {
         getNativeBridge()?.broadcastLanRadar?.(
           JSON.stringify({
             type: 'RING',
-            id: `ring-${Date.now()}`,
+            id: ringId,
             targetRadarId: target.radarId,
             fromRadarId: myRadarId,
             fromName: deviceNameRef.current,
@@ -1027,7 +1073,7 @@ export function useIntercom({
         radarWsRef.current.send(
           JSON.stringify({
             type: 'radar:ring',
-            id: `ring-${Date.now()}`,
+            id: ringId,
             targetRadarId: target.radarId,
             channelCode: targetChannel,
             passcode: targetPass || undefined,
@@ -1036,8 +1082,8 @@ export function useIntercom({
         );
       }
 
-      // 3. Publish directly to target's Serverless MQTT inbox if needed
-      if (target.radarId && !radarWsRef.current) {
+      // 3. Always publish to target's global MQTT inbox too so Web & APK peers ring reliably
+      if (target.radarId) {
         const oneShot = new ServerlessMqttSignaling({
           topic: `wavelink/v2/inbox/${target.radarId}`,
           clientId: `wlr-ring-${Math.random().toString(36).slice(2, 7)}`,
@@ -1045,7 +1091,7 @@ export function useIntercom({
             oneShot.publish(
               JSON.stringify({
                 type: 'RING',
-                id: `ring-${Date.now()}`,
+                id: ringId,
                 fromRadarId: myRadarId,
                 fromName: deviceNameRef.current,
                 fromAvatar: avatarRef.current,
@@ -1800,6 +1846,9 @@ export function useIntercom({
       source.buffer = buffer;
       source.connect(destination);
 
+      if (nextPcmPlayTimeRef.current > ctx.currentTime + 0.65) {
+        nextPcmPlayTimeRef.current = ctx.currentTime + 0.03;
+      }
       const startAt = Math.max(ctx.currentTime + 0.02, nextPcmPlayTimeRef.current);
       source.start(startAt);
       nextPcmPlayTimeRef.current = startAt + buffer.duration;
@@ -2167,11 +2216,23 @@ export function useIntercom({
         return await new Promise<boolean>((resolve) => {
           let settled = false;
           let mqttPingTimer: number | null = null;
+          let lastHelloAt = 0;
+          const connectTimeoutId = asPrimary
+            ? window.setTimeout(() => {
+                if (!settled) {
+                  settled = true;
+                  setConnectError('GENERIC');
+                  setConnectionState('disconnected');
+                  resolve(false);
+                }
+              }, 12_000)
+            : null;
           const client = new ServerlessMqttSignaling({
             topic,
             clientId: `wl-${pid.slice(0, 12)}-${Math.random().toString(36).slice(2, 6)}`,
             onConnected: () => {
               if (seq !== connectionSeqRef.current) {
+                if (connectTimeoutId !== null) clearTimeout(connectTimeoutId);
                 if (mqttPingTimer !== null) clearInterval(mqttPingTimer);
                 client.close();
                 if (!settled) {
@@ -2182,6 +2243,7 @@ export function useIntercom({
               }
               if (!settled) {
                 settled = true;
+                if (connectTimeoutId !== null) clearTimeout(connectTimeoutId);
                 resolve(true);
               }
               if (asPrimary) {
@@ -2189,19 +2251,31 @@ export function useIntercom({
                 setConnectError(null);
                 acquireBackgroundProtections(cleanedCode);
               }
-              // 3-burst hello so online peers joining together discover immediately
-              void publishMqttEnvelope({ type: 'presence:hello', mode: targetMode });
-              void publishMqttEnvelope({ type: 'rtt:self', t: performance.now() });
-              window.setTimeout(() => {
-                if (seq === connectionSeqRef.current && mqttRef.current === client) {
+              const now = Date.now();
+              const isFirstHello = lastHelloAt === 0;
+              if (now - lastHelloAt > 40) {
+                lastHelloAt = now;
+                // Announce immediately whenever a broker or Port-443 relay finishes connecting/subscribing
+                const sendDiscoveryPair = () => {
+                  if (seq !== connectionSeqRef.current || mqttRef.current !== client) return;
                   void publishMqttEnvelope({ type: 'presence:hello', mode: targetMode });
+                  if (avatarRef.current) {
+                    // Also send compact ping (<350B, no avatar) so 4KB-capped HTTPS relays discover immediately
+                    window.setTimeout(() => {
+                      if (seq === connectionSeqRef.current && mqttRef.current === client) {
+                        void publishMqttEnvelope({ type: 'presence:ping', mode: targetMode });
+                      }
+                    }, 100);
+                  }
+                };
+                sendDiscoveryPair();
+                void publishMqttEnvelope({ type: 'rtt:self', t: performance.now() });
+                if (isFirstHello) {
+                  window.setTimeout(sendDiscoveryPair, 450);
+                  window.setTimeout(sendDiscoveryPair, 1300);
+                  window.setTimeout(sendDiscoveryPair, 2600);
                 }
-              }, 600);
-              window.setTimeout(() => {
-                if (seq === connectionSeqRef.current && mqttRef.current === client) {
-                  void publishMqttEnvelope({ type: 'presence:hello', mode: targetMode });
-                }
-              }, 1600);
+              }
 
               if (mqttPingTimer !== null) clearInterval(mqttPingTimer);
               mqttPingTimer = window.setInterval(() => {
@@ -2213,13 +2287,13 @@ export function useIntercom({
                 if (asPrimary) {
                   void publishMqttEnvelope({ type: 'rtt:self', t: performance.now() });
                 }
-                const now = Date.now();
+                const cutoffNow = Date.now();
                 for (const [remoteId, lastSeen] of peerLastSeenRef.current.entries()) {
-                  if (peerSourceRef.current.get(remoteId) === 'mqtt' && now - lastSeen > 22_000) {
+                  if (peerSourceRef.current.get(remoteId) === 'mqtt' && cutoffNow - lastSeen > 22_000) {
                     cleanupPeer(remoteId);
                   }
                 }
-              }, 5000);
+              }, 3500);
             },
             onMessage: async (rawEnvelope) => {
               if (seq !== connectionSeqRef.current) return;
@@ -2256,13 +2330,13 @@ export function useIntercom({
               const remoteName = String(inner.deviceName ?? 'Unit');
               const remoteAvatar = typeof inner.avatarDataUrl === 'string' ? inner.avatarDataUrl : undefined;
               const remoteMode = inner.mode === 'hotspot' ? 'hotspot' : 'internet';
+              const wasKnownPeer = peerLastSeenRef.current.has(remoteId);
               peerLastSeenRef.current.set(remoteId, Date.now());
               if (!peerSourceRef.current.has(remoteId)) {
                 peerSourceRef.current.set(remoteId, 'mqtt');
               }
 
               if (inner.type === 'presence:hello' || inner.type === 'presence:ping') {
-                let isNew = false;
                 setPeers((prev) => {
                   const existing = prev.find((p) => p.peerId === remoteId);
                   if (existing) {
@@ -2277,7 +2351,6 @@ export function useIntercom({
                         : p,
                     );
                   }
-                  isNew = true;
                   return [
                     ...prev,
                     {
@@ -2293,10 +2366,10 @@ export function useIntercom({
                   ];
                 });
 
-                if (inner.type === 'presence:hello') {
+                if (inner.type === 'presence:hello' || !wasKnownPeer) {
                   void publishMqttEnvelope({ type: 'presence:ping', mode: targetMode });
                 }
-                if (isNew || !peerConnectionsRef.current.has(remoteId)) {
+                if (!wasKnownPeer || !peerConnectionsRef.current.has(remoteId)) {
                   const initiator = pid < remoteId;
                   void createPeerConnection(remoteId, remoteName, initiator);
                 }
@@ -2335,6 +2408,7 @@ export function useIntercom({
               if (seq !== connectionSeqRef.current) return;
               if (!settled) {
                 settled = true;
+                if (connectTimeoutId !== null) clearTimeout(connectTimeoutId);
                 if (asPrimary) {
                   setConnectError('GENERIC');
                   setConnectionState('disconnected');
@@ -2348,6 +2422,7 @@ export function useIntercom({
           client.connect();
           if (!asPrimary) {
             settled = true;
+            if (connectTimeoutId !== null) clearTimeout(connectTimeoutId);
             resolve(true);
           }
         });
@@ -2375,7 +2450,8 @@ export function useIntercom({
       targetMode: TransportMode,
       seq: number,
     ): Promise<boolean> => {
-      await ensureLocalMic();
+      // Request microphone in parallel so Android permission dialog never stalls joining the online room
+      void ensureLocalMic();
       if (seq !== connectionSeqRef.current) return false;
       const pid =
         myPeerIdRef.current ||
@@ -2432,10 +2508,10 @@ export function useIntercom({
         if (!remoteId || remoteId === pid) return;
         const remoteName = String(inner.deviceName ?? 'Hotspot Peer');
         const remoteAvatar = typeof inner.avatarDataUrl === 'string' ? inner.avatarDataUrl : undefined;
+        const wasKnownLanPeer = peerLastSeenRef.current.has(remoteId);
         peerLastSeenRef.current.set(remoteId, Date.now());
 
         if (inner.type === 'presence:hello' || inner.type === 'presence:ping') {
-          let isNew = false;
           setPeers((prev) => {
             const existing = prev.find((p) => p.peerId === remoteId);
             if (existing) {
@@ -2450,7 +2526,6 @@ export function useIntercom({
                   : p,
               );
             }
-            isNew = true;
             return [
               ...prev,
               {
@@ -2466,10 +2541,10 @@ export function useIntercom({
             ];
           });
 
-          if (inner.type === 'presence:hello') {
+          if (inner.type === 'presence:hello' || !wasKnownLanPeer) {
             void publishLanRoomEnvelope({ type: 'presence:ping', mode: 'hotspot' });
           }
-          if (isNew || !peerConnectionsRef.current.has(remoteId)) {
+          if (!wasKnownLanPeer || !peerConnectionsRef.current.has(remoteId)) {
             const initiator = pid < remoteId;
             void createPeerConnection(remoteId, remoteName, initiator);
           }
@@ -2577,27 +2652,59 @@ export function useIntercom({
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (authToken) headers.Authorization = `Bearer ${authToken}`;
 
-      const res = await fetch(resolveApiUrl('/api/channels/join'), {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          channelCode: cleanedCode,
-          passcode: targetPasscode,
-          deviceName: deviceNameRef.current,
-          avatarDataUrl: avatarRef.current,
-          mode: targetMode,
-          ...(preferredPeerId ? { preferredPeerId } : {}),
-        }),
-      });
+      const joinAbort = new AbortController();
+      const joinTimer = window.setTimeout(() => joinAbort.abort(), 5000);
+      let res: Response;
+      try {
+        res = await fetch(resolveApiUrl('/api/channels/join'), {
+          method: 'POST',
+          headers,
+          signal: joinAbort.signal,
+          body: JSON.stringify({
+            channelCode: cleanedCode,
+            passcode: targetPasscode,
+            deviceName: deviceNameRef.current,
+            avatarDataUrl: avatarRef.current,
+            mode: targetMode,
+            ...(preferredPeerId ? { preferredPeerId } : {}),
+          }),
+        });
+      } catch {
+        clearTimeout(joinTimer);
+        if (seq !== connectionSeqRef.current) return 'cancelled';
+        if (!hasCustomServer) {
+          return 'fallback_mqtt';
+        }
+        shouldStayConnectedRef.current = false;
+        setConnectionState('disconnected');
+        setConnectError('GENERIC');
+        return 'auth_error';
+      }
+      clearTimeout(joinTimer);
 
       if (seq !== connectionSeqRef.current) return 'cancelled';
 
-      const data = (await res.json()) as {
+      if (res.status === 404 && !hasCustomServer) {
+        return 'fallback_mqtt';
+      }
+
+      let data: {
         error?: string;
         roomToken?: string;
         peerId?: string;
         channelCode?: string;
-      };
+      } = {};
+      try {
+        data = (await res.json()) as typeof data;
+      } catch {
+        if (!hasCustomServer) {
+          return 'fallback_mqtt';
+        }
+        shouldStayConnectedRef.current = false;
+        setConnectionState('disconnected');
+        setConnectError('GENERIC');
+        return 'auth_error';
+      }
 
       if (!res.ok || !data.roomToken) {
         if (res.status === 404 && !hasCustomServer) {
@@ -2619,10 +2726,49 @@ export function useIntercom({
         setMyPeerId(data.peerId);
       }
 
+      // Start multi-relay serverless bridge immediately in parallel when no custom server is forced
+      if (!hasCustomServer && targetMode === 'internet' && !mqttRef.current && myPeerIdRef.current) {
+        void attachMqttBridge(cleanedCode, targetPasscode, targetMode, seq, myPeerIdRef.current, false);
+      }
+
       const ws = new WebSocket(resolveWsUrl(`/ws?token=${encodeURIComponent(data.roomToken)}`));
       wsRef.current = ws;
+      let wsOpenedOnce = false;
+      const promoteFallbackBridge = () => {
+        wsRef.current = null;
+        if (mqttRef.current?.isOpen()) {
+          setConnectionState('connected');
+          setConnectError(null);
+          acquireBackgroundProtections(cleanedCode);
+        } else {
+          mqttRef.current?.close();
+          mqttRef.current = null;
+          void attachMqttBridge(
+            cleanedCode,
+            targetPasscode,
+            targetMode,
+            seq,
+            myPeerIdRef.current || `wl-${Date.now().toString(36)}`,
+            true,
+          );
+        }
+      };
+      const wsHandshakeWatchdog = !hasCustomServer
+        ? window.setTimeout(() => {
+            if (seq === connectionSeqRef.current && wsRef.current === ws && !wsOpenedOnce) {
+              try {
+                ws.close();
+              } catch {
+                // ignore
+              }
+              promoteFallbackBridge();
+            }
+          }, 3500)
+        : null;
 
       ws.onopen = () => {
+        wsOpenedOnce = true;
+        if (wsHandshakeWatchdog !== null) clearTimeout(wsHandshakeWatchdog);
         if (seq !== connectionSeqRef.current || wsRef.current !== ws) {
           ws.close();
           return;
@@ -2638,7 +2784,6 @@ export function useIntercom({
         }, 4000);
         ws.send(JSON.stringify({ type: 'ping', t: performance.now() }));
 
-        // Attach shared MQTT bridge in background when no custom server is forced so APK & Web peers interoperate
         if (!hasCustomServer && targetMode === 'internet' && !mqttRef.current && myPeerIdRef.current) {
           void attachMqttBridge(cleanedCode, targetPasscode, targetMode, seq, myPeerIdRef.current, false);
         }
@@ -2721,9 +2866,14 @@ export function useIntercom({
       };
 
       ws.onclose = () => {
+        if (wsHandshakeWatchdog !== null) clearTimeout(wsHandshakeWatchdog);
         if (seq !== connectionSeqRef.current || wsRef.current !== ws) return;
+        if (!wsOpenedOnce && !hasCustomServer) {
+          promoteFallbackBridge();
+          return;
+        }
         if (shouldStayConnectedRef.current) {
-          // Keep UI connected if MQTT bridge is open, otherwise show brief reconnecting and preserve peerId/WebRTC!
+          // Keep UI connected if MQTT/relay bridge is open, otherwise show brief reconnecting and preserve peerId/WebRTC!
           if (!mqttRef.current?.isOpen()) {
             setConnectionState('connecting');
           }
@@ -2782,29 +2932,30 @@ export function useIntercom({
       setConnectError(null);
       setConnectionState('connecting');
 
-      const cleanedCode = targetChannelCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+      const cleanedCode = normalizeChannelCodeInput(targetChannelCode);
+      const cleanedPass = normalizePasscodeInput(targetPasscode);
       if (cleanedCode.length < 2) {
         shouldStayConnectedRef.current = false;
         setConnectionState('disconnected');
         setConnectError('INVALID_CHANNEL');
         return false;
       }
-      if (targetPasscode.length < 4 || targetPasscode.length > 64) {
+      if (cleanedPass.length < 4 || cleanedPass.length > 64) {
         shouldStayConnectedRef.current = false;
         setConnectionState('disconnected');
         setConnectError('INVALID_PASSCODE');
         return false;
       }
 
-      channelRef.current = { code: cleanedCode, pass: targetPasscode, mode: targetMode };
+      channelRef.current = { code: cleanedCode, pass: cleanedPass, mode: targetMode };
       setChannelCode(cleanedCode);
-      setPasscode(targetPasscode);
+      setPasscode(cleanedPass);
       setMode(targetMode);
       shouldStayConnectedRef.current = true;
       try {
         localStorage.setItem(
           SESSION_STORAGE_KEY,
-          JSON.stringify({ channelCode: cleanedCode, passcode: targetPasscode, mode: targetMode } satisfies SavedSession),
+          JSON.stringify({ channelCode: cleanedCode, passcode: cleanedPass, mode: targetMode } satisfies SavedSession),
         );
       } catch {
         // ignore
@@ -2815,39 +2966,39 @@ export function useIntercom({
 
       // 1. Offline Hotspot Mode on Android APK -> Direct LAN Hub (zero internet dependency)
       if (targetMode === 'hotspot' && hasNativeLan && !hasCustomServer) {
-        return connectHotspotLan(cleanedCode, targetPasscode, seq);
+        return connectHotspotLan(cleanedCode, cleanedPass, seq);
       }
 
-      // 2. Native Capacitor APK without custom server -> Single-socket Shared MQTT Hub + WebRTC
+      // 2. Native Capacitor APK without custom server -> Unified Multi-Relay Hub + WebRTC
       if (!hasCustomServer && isNativeCapacitorOrigin()) {
-        const ok = await connectServerlessWss(cleanedCode, targetPasscode, targetMode, seq);
+        const ok = await connectServerlessWss(cleanedCode, cleanedPass, targetMode, seq);
         if (!ok && seq === connectionSeqRef.current) {
           shouldStayConnectedRef.current = false;
         }
         return ok;
       }
 
-      // 3. Web / PWA / Custom Server -> First-party Express WebSocket + background MQTT bridge
+      // 3. Web / PWA / Custom Server -> First-party Express WebSocket + background MQTT/Nostr bridge
       try {
-        await ensureLocalMic();
+        void ensureLocalMic();
         if (seq !== connectionSeqRef.current) return false;
 
         const outcome = await openServerWebSocket(
           cleanedCode,
-          targetPasscode,
+          cleanedPass,
           targetMode,
           seq,
           hasCustomServer,
         );
         if (outcome === 'ok') return true;
         if (outcome === 'fallback_mqtt') {
-          return connectServerlessWss(cleanedCode, targetPasscode, targetMode, seq);
+          return connectServerlessWss(cleanedCode, cleanedPass, targetMode, seq);
         }
         return false;
       } catch {
         if (seq !== connectionSeqRef.current) return false;
         if (!hasCustomServer) {
-          return connectServerlessWss(cleanedCode, targetPasscode, targetMode, seq);
+          return connectServerlessWss(cleanedCode, cleanedPass, targetMode, seq);
         }
         setConnectError('GENERIC');
         setConnectionState('disconnected');
@@ -3235,7 +3386,7 @@ export function useIntercom({
         const source = ctx.createMediaStreamSource(stream);
         const processor = ctx.createScriptProcessor(4096, 1, 1);
         const q = audioSettingsRef.current.audioQuality;
-        const targetRate = q === 'ultra' ? 32000 : q === 'standard' ? 16000 : 24000;
+        const targetRate = q === 'ultra' ? 20000 : q === 'standard' ? 12000 : 16000;
         const batchSamples = Math.round(targetRate * 0.24);
         const ratio = Math.max(1, ctx.sampleRate / targetRate);
         pcmAccumRef.current = [];

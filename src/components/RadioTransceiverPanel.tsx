@@ -74,7 +74,9 @@ import {
   setStandaloneHardwareTorch,
   setTrackTorch,
 } from '../utils/cameraLens';
-import { resolveApiUrl } from '../utils/serverUrl';
+import { getCustomServerUrl, resolveApiUrl } from '../utils/serverUrl';
+import { ensureOnlineRelayConnected, isAnyMqttRelayOpen } from '../utils/mqttSignaling';
+import { normalizeAsciiDigits } from '../utils/normalizeInput';
 
 const TORCH_PATTERN_STEPS: Record<
   Exclude<TorchPattern, 'steady'>,
@@ -395,10 +397,54 @@ export function RadioTransceiverPanel({
     : undefined;
 
   const checkInternetConnectivity = useCallback(async () => {
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      setInternetStatus('offline');
+    const isNativeCapacitor =
+      typeof window !== 'undefined' &&
+      (window.location.protocol === 'capacitor:' ||
+        (window.location.hostname === 'localhost' && !window.location.port) ||
+        Boolean((window as unknown as { WaveLinkNative?: unknown }).WaveLinkNative));
+    const hasCustomServer = Boolean(getCustomServerUrl());
+
+    // On native Capacitor APK without a custom WaveLink server, never probe local https://localhost/api/health (which returns 404)
+    if (isNativeCapacitor && !hasCustomServer) {
+      ensureOnlineRelayConnected();
+      if (isAnyMqttRelayOpen()) {
+        setInternetStatus('online');
+        return;
+      }
+      setInternetStatus('checking');
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 3500);
+      try {
+        await Promise.any([
+          fetch('https://relay.primal.net', {
+            mode: 'no-cors',
+            cache: 'no-store',
+            signal: controller.signal,
+          }),
+          fetch('https://nos.lol', {
+            mode: 'no-cors',
+            cache: 'no-store',
+            signal: controller.signal,
+          }),
+          fetch('https://public.cloud.shiftr.io', {
+            mode: 'no-cors',
+            cache: 'no-store',
+            signal: controller.signal,
+          }),
+        ]);
+        setInternetStatus('online');
+      } catch {
+        setInternetStatus(
+          isAnyMqttRelayOpen() || (typeof navigator !== 'undefined' && navigator.onLine)
+            ? 'online'
+            : 'offline',
+        );
+      } finally {
+        clearTimeout(timeoutId);
+      }
       return;
     }
+
     setInternetStatus('checking');
     const controller = new AbortController();
     const timeoutId = window.setTimeout(() => controller.abort(), 3500);
@@ -407,9 +453,23 @@ export function RadioTransceiverPanel({
         cache: 'no-store',
         signal: controller.signal,
       });
-      setInternetStatus(resp.ok ? 'online' : 'offline');
+      if (resp.ok) {
+        setInternetStatus('online');
+      } else if (resp.status === 404 && !hasCustomServer) {
+        setInternetStatus(
+          isAnyMqttRelayOpen() || (typeof navigator !== 'undefined' && navigator.onLine)
+            ? 'online'
+            : 'offline',
+        );
+      } else {
+        setInternetStatus('offline');
+      }
     } catch {
-      setInternetStatus(typeof navigator !== 'undefined' && navigator.onLine ? 'online' : 'offline');
+      setInternetStatus(
+        isAnyMqttRelayOpen() || (typeof navigator !== 'undefined' && navigator.onLine)
+          ? 'online'
+          : 'offline',
+      );
     } finally {
       clearTimeout(timeoutId);
     }
@@ -448,6 +508,12 @@ export function RadioTransceiverPanel({
       window.removeEventListener('offline', onOffline);
     };
   }, [checkInternetConnectivity]);
+
+  useEffect(() => {
+    if (internetStatus !== 'online' && (isAnyMqttRelayOpen() || radarPeers.some((p) => p.source === 'mqtt-radar'))) {
+      setInternetStatus('online');
+    }
+  }, [internetStatus, radarPeers]);
 
   // Flashlight Dark-Signaling & Pattern Sequencer
   const torchActiveTrackRef = useRef<MediaStreamTrack | null>(null);
@@ -1141,7 +1207,7 @@ export function RadioTransceiverPanel({
 
   const handleSubmitConnect = async (e: React.FormEvent) => {
     e.preventDefault();
-    await onConnect(inputChannel, inputPass, mode);
+    await onConnect(normalizeAsciiDigits(inputChannel), normalizeAsciiDigits(inputPass).trim(), mode);
   };
 
   const triggerHaptic = (pattern: number | number[]) => {
@@ -1401,7 +1467,7 @@ export function RadioTransceiverPanel({
                   <input
                     type="text"
                     value={inputChannel}
-                    onChange={(e) => setInputChannel(e.target.value.toUpperCase())}
+                    onChange={(e) => setInputChannel(normalizeAsciiDigits(e.target.value).toUpperCase())}
                     placeholder={t.connection.channelPlaceholder}
                     required
                     className="min-h-[40px] px-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
@@ -1415,7 +1481,7 @@ export function RadioTransceiverPanel({
                     <input
                       type={showPass ? 'text' : 'password'}
                       value={inputPass}
-                      onChange={(e) => setInputPass(e.target.value)}
+                      onChange={(e) => setInputPass(normalizeAsciiDigits(e.target.value))}
                       placeholder={t.connection.passcodePlaceholder}
                       required
                       minLength={4}
@@ -1580,7 +1646,7 @@ export function RadioTransceiverPanel({
                       <input
                         type="text"
                         value={inputChannel}
-                        onChange={(e) => setInputChannel(e.target.value.toUpperCase())}
+                        onChange={(e) => setInputChannel(normalizeAsciiDigits(e.target.value).toUpperCase())}
                         placeholder="WIFI-01"
                         required
                         className="min-h-[40px] px-2.5 rounded-xl bg-slate-950 border border-slate-700 font-mono text-xs font-semibold text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
@@ -1594,7 +1660,7 @@ export function RadioTransceiverPanel({
                         <input
                           type={showPass ? 'text' : 'password'}
                           value={inputPass}
-                          onChange={(e) => setInputPass(e.target.value)}
+                          onChange={(e) => setInputPass(normalizeAsciiDigits(e.target.value))}
                           placeholder={t.connection.passcodePlaceholder}
                           required
                           minLength={4}
