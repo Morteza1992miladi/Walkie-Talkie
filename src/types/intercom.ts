@@ -179,6 +179,7 @@ export interface AudioSettings {
   rogerBeep: boolean;
   speakerGain: number; // 0.3 to 3.0 (30% - 300%)
   openMic: boolean;
+  voxEnabled?: boolean;
   audioQuality: AudioQuality;
 }
 

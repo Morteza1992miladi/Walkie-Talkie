@@ -128,6 +128,9 @@ export interface MobileCopy {
   incomingPreviewLabel: string;
   typingPreviewLabel: string;
   sensorSelectLabel: string;
+  voxLabel: string;
+  voxListening: string;
+  voxSpeaking: string;
 }
 
 const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 'de', MobileCopy> = {
@@ -252,6 +255,9 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     incomingPreviewLabel: 'در حال ارسال برای شما...',
     typingPreviewLabel: 'در حال نوشتن پیام...',
     sensorSelectLabel: 'سنسور دوربین پشت گوشی',
+    voxLabel: 'تشخیص صدا',
+    voxListening: 'تشخیص صدا فعال (گوش‌به‌زنگ)',
+    voxSpeaking: 'ارسال خودکار صدا فعال',
   },
   en: {
     installBtn: 'Install Mobile App',
@@ -374,6 +380,9 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     incomingPreviewLabel: 'Incoming transfer...',
     typingPreviewLabel: 'Typing live...',
     sensorSelectLabel: 'Hardware Rear Sensor',
+    voxLabel: 'Auto Voice',
+    voxListening: 'VOX Listening (Speak to Talk)',
+    voxSpeaking: 'Voice Detected · Sending',
   },
   ar: {
     installBtn: 'تثبيت التطبيق على الجوال',
@@ -496,6 +505,9 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     incomingPreviewLabel: 'جاري الإرسال إليك...',
     typingPreviewLabel: 'يكتب الآن...',
     sensorSelectLabel: 'مستشعر الكاميرا الخلفية',
+    voxLabel: 'صوت تلقائي',
+    voxListening: 'استماع تلقائي (تحدث للإرسال)',
+    voxSpeaking: 'تم رصد الصوت · إرسال',
   },
   tr: {
     installBtn: 'Mobil Uygulamayı Yükle',
@@ -618,6 +630,9 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     incomingPreviewLabel: 'Size gönderiliyor...',
     typingPreviewLabel: 'Yazıyor...',
     sensorSelectLabel: 'Donanım Arka Sensör',
+    voxLabel: 'Oto Ses (VOX)',
+    voxListening: 'VOX Dinliyor (Konuşun)',
+    voxSpeaking: 'Ses Algılandı · İletiliyor',
   },
   ru: {
     installBtn: 'Установить на телефон',
@@ -740,6 +755,9 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     incomingPreviewLabel: 'Отправляется вам...',
     typingPreviewLabel: 'Печатает...',
     sensorSelectLabel: 'Датчик камеры',
+    voxLabel: 'Авто-голос',
+    voxListening: 'VOX ожидание (говорите)',
+    voxSpeaking: 'Голос активен · Передача',
   },
   es: {
     installBtn: 'Instalar en el Móvil',
@@ -862,6 +880,9 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     incomingPreviewLabel: 'Recibiendo envío...',
     typingPreviewLabel: 'Escribiendo...',
     sensorSelectLabel: 'Sensor de Cámara',
+    voxLabel: 'Voz Auto',
+    voxListening: 'VOX Escuchando (Hable)',
+    voxSpeaking: 'Voz Detectada · Enviando',
   },
   fr: {
     installBtn: 'Installer sur Mobile',
@@ -984,6 +1005,9 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     incomingPreviewLabel: 'Réception en cours...',
     typingPreviewLabel: 'Écrit...',
     sensorSelectLabel: 'Capteur Caméra',
+    voxLabel: 'Voix Auto',
+    voxListening: 'VOX Écoute (Parlez)',
+    voxSpeaking: 'Voix Détectée · Envoi',
   },
   de: {
     installBtn: 'Mobil-App Installieren',
@@ -1106,6 +1130,9 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     incomingPreviewLabel: 'Eingehende Übertragung...',
     typingPreviewLabel: 'Schreibt...',
     sensorSelectLabel: 'Kamera-Sensor',
+    voxLabel: 'Auto-Stimme',
+    voxListening: 'VOX Bereit (Sprechen)',
+    voxSpeaking: 'Stimme Erkannt · Sendet',
   },
 };
 

@@ -49,7 +49,7 @@ export async function compressFileToDataUrl(
 
 export async function compressAvatarToDataUrl(file: File): Promise<string> {
   const bitmap = await createImageBitmap(file);
-  const size = 160;
+  const size = 240;
   const minSide = Math.min(bitmap.width, bitmap.height);
   const sx = Math.floor((bitmap.width - minSide) / 2);
   const sy = Math.floor((bitmap.height - minSide) / 2);
@@ -62,7 +62,7 @@ export async function compressAvatarToDataUrl(file: File): Promise<string> {
   ctx.drawImage(bitmap, sx, sy, minSide, minSide, 0, 0, size, size);
   bitmap.close();
 
-  return canvas.toDataURL('image/jpeg', 0.85);
+  return canvas.toDataURL('image/jpeg', 0.84);
 }
 
 export function fileToDataUrl(file: Blob): Promise<string> {

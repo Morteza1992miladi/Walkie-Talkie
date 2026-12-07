@@ -396,6 +396,7 @@ export function ConnectionSecurityPanel({
 
         {(
           [
+            ['voxEnabled', mobileCopy.voxLabel],
             ['noiseSuppression', t.security.noiseSuppression],
             ['echoCancellation', t.security.echoCancellation],
             ['autoGainControl', t.security.autoGain],
@@ -410,7 +411,14 @@ export function ConnectionSecurityPanel({
             <input
               type="checkbox"
               checked={Boolean(audioSettings[key])}
-              onChange={(e) => onUpdateAudioSettings({ [key]: e.target.checked })}
+              onChange={(e) => {
+                const checked = e.target.checked;
+                if (key === 'voxEnabled' && checked) {
+                  onUpdateAudioSettings({ voxEnabled: true, openMic: false });
+                } else {
+                  onUpdateAudioSettings({ [key]: checked });
+                }
+              }}
               className="w-5 h-5 accent-orange-600 rounded cursor-pointer"
             />
           </label>

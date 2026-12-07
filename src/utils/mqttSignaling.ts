@@ -260,19 +260,20 @@ class SharedMqttHub {
     };
   }
 
-  publish(topic: string, message: string): void {
+  publish(topic: string, message: string, options?: { fastOnly?: boolean }): void {
     const openSlots = this.slots.filter((s) => s.connAcked && s.ws?.readyState === WebSocket.OPEN);
     if (openSlots.length > 0) {
       const pkt = buildPublishPacket(topic, message);
-      // Fan out ALL control, presence, RTC & chat payloads (<24KB) across ALL open brokers.
-      // Only large high-rate media streams target active peer brokers to conserve cellular data.
+      // Fan out control/presence/chat packets across ALL open brokers;
+      // route large payloads and high-rate real-time voice frames to top active brokers to save weak-net upload bandwidth.
       const now = Date.now();
       let targets = openSlots;
-      if (message.length > 24_000 && openSlots.length > 2) {
+      if ((options?.fastOnly || message.length > 24_000) && openSlots.length > 2) {
         const active = openSlots.filter(
           (s) => s.config.id === 'shiftr-443' || now - s.lastPeerRxAt < 60_000,
         );
-        targets = active.length > 0 ? active.slice(0, 3) : openSlots.slice(0, 3);
+        const cap = options?.fastOnly ? 2 : 3;
+        targets = active.length > 0 ? active.slice(0, cap) : openSlots.slice(0, cap);
       }
       let sentAny = false;
       for (const slot of targets) {
@@ -286,6 +287,7 @@ class SharedMqttHub {
       if (sentAny) return;
     }
 
+    if (options?.fastOnly) return;
     if (this.pendingQueue.length >= 60) {
       this.pendingQueue.shift();
     }
@@ -653,7 +655,16 @@ class UnifiedOnlineRelayHub {
     };
   }
 
-  publish(topic: string, message: string): void {
+  publish(topic: string, message: string, options?: { fastOnly?: boolean }): void {
+    if (options?.fastOnly) {
+      // High-rate real-time voice/video frames use persistent low-latency MQTT brokers when open;
+      // fall back to Nostr only when MQTT is unavailable and skip WebTorrent tracker overhead.
+      this.mqtt.publish(topic, message, { fastOnly: true });
+      if (!this.mqtt.isOpen() && this.nostr.isOpen()) {
+        this.nostr.publish(topic, message);
+      }
+      return;
+    }
     this.mqtt.publish(topic, message);
     this.nostr.publish(topic, message);
     this.webtorrent.publish(topic, message);
@@ -753,9 +764,9 @@ export class ServerlessMqttSignaling {
     getSharedRelayHub().ensureConnected();
   }
 
-  publish(message: string): void {
+  publish(message: string, options?: { fastOnly?: boolean }): void {
     if (this.closed) return;
-    getSharedRelayHub().publish(this.topic, message);
+    getSharedRelayHub().publish(this.topic, message, options);
   }
 
   close(): void {

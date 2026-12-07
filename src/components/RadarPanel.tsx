@@ -461,9 +461,9 @@ export function RadarPanel({
               onChange={(e) => setSelectedChannel(normalizeAsciiDigits(e.target.value).toUpperCase())}
               placeholder={t.connection.channelPlaceholder}
               required
-              className="sm:w-32 min-h-[42px] px-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono text-xs font-bold text-slate-900 dark:text-slate-100"
+              className="w-full min-w-0 sm:w-32 min-h-[42px] px-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono text-xs font-bold text-slate-900 dark:text-slate-100"
             />
-            <div className="relative flex-1 flex items-center">
+            <div className="relative flex-1 min-w-0 flex items-center">
               <input
                 ref={pairInputRef}
                 type={showPairPass ? 'text' : 'password'}
@@ -475,7 +475,7 @@ export function RadarPanel({
                 placeholder={t.connection.passcodePlaceholder}
                 required
                 minLength={4}
-                className="w-full min-h-[42px] px-3 pe-10 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono text-xs text-slate-900 dark:text-slate-100"
+                className="w-full min-w-0 min-h-[42px] px-3 pe-10 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono text-xs text-slate-900 dark:text-slate-100"
               />
               <button
                 type="button"
@@ -509,7 +509,7 @@ export function RadarPanel({
             return (
               <div
                 key={peer.radarId}
-                className={`py-2.5 px-2 rounded-xl flex items-center justify-between gap-2 transition-colors ${
+                className={`py-2.5 px-2 rounded-xl flex flex-wrap items-center justify-between gap-2 transition-colors ${
                   isSelected ? 'bg-orange-50/80 dark:bg-orange-950/25' : ''
                 }`}
               >

@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Check,
   Download,
@@ -13,6 +13,7 @@ import {
   User,
   X,
   ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import type { ChannelMessage, IncomingTransferPreview } from '../types/intercom';
 import type { TranslationDict } from '../i18n/translations';
@@ -55,9 +56,30 @@ export function CameraMediaPanel({
   embedded = false,
 }: CameraMediaPanelProps) {
   const [textInput, setTextInput] = useState('');
-  const [lightboxImage, setLightboxImage] = useState<string | null>(null);
+  const [lightboxMedia, setLightboxMedia] = useState<{
+    url: string;
+    title?: string;
+    isAvatar?: boolean;
+  } | null>(null);
+  const [lightboxZoom, setLightboxZoom] = useState<number>(1);
   const [downloadedId, setDownloadedId] = useState<string | null>(null);
   const lastPreviewSentAtRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!lightboxMedia) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setLightboxMedia(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [lightboxMedia]);
+
+  const openLightbox = (url: string, title?: string, isAvatar = false) => {
+    setLightboxZoom(1);
+    setLightboxMedia({ url, title, isAvatar });
+  };
 
   const handleInputChange = (val: string) => {
     setTextInput(val);
@@ -120,7 +142,7 @@ export function CameraMediaPanel({
                 : t.media.messagePlaceholder
             }
             maxLength={400}
-            className={`flex-1 px-3 rounded-xl border text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600 ${
+            className={`flex-1 min-w-0 px-3 rounded-xl border text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600 ${
               embedded
                 ? 'min-h-[40px] py-1.5 bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-xs'
                 : 'min-h-[44px] py-2 bg-slate-50 dark:bg-slate-800/80 border-slate-200 dark:border-slate-700 text-sm'
@@ -197,12 +219,12 @@ export function CameraMediaPanel({
 
                 <div className="min-w-0 flex-1 flex flex-col gap-1">
                   <div className="flex items-center justify-between gap-2 text-xs">
-                    <div className="flex items-center gap-1.5 min-w-0">
+                    <div className="flex items-center gap-2 min-w-0">
                       {item.senderAvatar ? (
                         <img
                           src={item.senderAvatar}
                           alt={item.senderName}
-                          className="w-4 h-4 rounded-full object-cover shrink-0"
+                          className="w-8 h-8 rounded-full object-cover border border-amber-300 dark:border-amber-700 shrink-0"
                         />
                       ) : null}
                       <span className="font-bold text-slate-900 dark:text-slate-100 truncate">
@@ -275,37 +297,47 @@ export function CameraMediaPanel({
                       : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800'
                 }`}
               >
-                <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 mb-1.5">
-                  <div className="flex items-center gap-2 min-w-0">
+                <div className="flex items-start justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 mb-2">
+                  <div className="flex items-center gap-2.5 min-w-0">
                     {msg.senderAvatar ? (
-                      <img
-                        src={msg.senderAvatar}
-                        alt={msg.senderName}
-                        className="w-6 h-6 rounded-full object-cover border border-slate-200 dark:border-slate-700 shrink-0"
-                      />
+                      <button
+                        type="button"
+                        onClick={() => openLightbox(msg.senderAvatar!, msg.senderName, true)}
+                        className="relative group w-11 h-11 sm:w-12 sm:h-12 rounded-full overflow-hidden border-2 border-orange-500/45 dark:border-orange-400/50 shadow-sm shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 transition-transform active:scale-95"
+                        aria-label={msg.senderName}
+                      >
+                        <img
+                          src={msg.senderAvatar}
+                          alt={msg.senderName}
+                          className="w-full h-full object-cover"
+                        />
+                      </button>
                     ) : (
-                      <span className="w-6 h-6 rounded-full bg-slate-200 dark:bg-slate-700 flex items-center justify-center shrink-0">
-                        <User className="w-3.5 h-3.5 text-slate-600 dark:text-slate-300" />
+                      <span className="w-11 h-11 sm:w-12 sm:h-12 rounded-full bg-slate-200 dark:bg-slate-700 flex items-center justify-center shrink-0">
+                        <User className="w-5 h-5 text-slate-600 dark:text-slate-300" />
                       </span>
                     )}
-                    <span className="font-bold text-slate-900 dark:text-slate-100 truncate">
-                      {msg.senderName}
-                    </span>
-                    {msg.targetPeerId ? (
-                      <span className="text-[10px] font-bold text-orange-700 dark:text-orange-400 truncate">
-                        → {msg.targetPeerName || mobileCopy.privateToBadge}
+                    <div className="min-w-0 flex flex-col">
+                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                        <span className="font-bold text-sm text-slate-900 dark:text-slate-100 truncate max-w-[160px] sm:max-w-none">
+                          {msg.senderName}
+                        </span>
+                        {msg.targetPeerId ? (
+                          <span className="text-[10px] font-bold text-orange-700 dark:text-orange-400 truncate">
+                            → {msg.targetPeerName || mobileCopy.privateToBadge}
+                          </span>
+                        ) : null}
+                      </div>
+                      <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                        {new Date(msg.timestamp).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          second: '2-digit',
+                        })}
                       </span>
-                    ) : null}
-                    <span aria-hidden="true">·</span>
-                    <span className="font-mono">
-                      {new Date(msg.timestamp).toLocaleTimeString([], {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                        second: '2-digit',
-                      })}
-                    </span>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-1.5 shrink-0 font-mono">
+                  <div className="flex items-center gap-1.5 shrink-0 font-mono pt-1">
                     {msg.encrypted ? (
                       <Lock className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                     ) : null}
@@ -341,18 +373,18 @@ export function CameraMediaPanel({
                 ) : null}
 
                 {msg.kind === 'photo' && msg.imageDataUrl ? (
-                  <div className="mt-1 flex flex-col gap-1.5">
+                  <div className="mt-1.5 flex flex-col gap-1.5">
                     <button
                       type="button"
-                      onClick={() => setLightboxImage(msg.imageDataUrl!)}
-                      className="relative group rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 text-left"
+                      onClick={() => openLightbox(msg.imageDataUrl!, msg.caption || msg.senderName, false)}
+                      className="relative group w-full rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 text-start cursor-zoom-in focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-600"
                     >
                       <img
                         src={msg.imageDataUrl}
                         alt={msg.caption || 'Field photo'}
-                        className="w-full max-h-[240px] object-cover block"
+                        className="w-full max-h-[260px] object-cover block"
                       />
-                      <span className="absolute bottom-2 end-2 p-1.5 rounded-lg bg-black/70 text-white opacity-90">
+                      <span className="absolute bottom-2 end-2 p-2 rounded-lg bg-black/70 text-white opacity-95 shadow-sm">
                         <ZoomIn className="w-4 h-4" />
                       </span>
                     </button>
@@ -501,38 +533,85 @@ export function CameraMediaPanel({
         </div>
       </section>
 
-      {lightboxImage ? (
+      {lightboxMedia ? (
         <div
-          className="fixed inset-0 z-50 bg-black/90 flex items-center justify-center p-4"
-          onClick={() => setLightboxImage(null)}
+          className="fixed inset-0 z-[80] bg-black/95 flex flex-col pt-[max(0.75rem,env(safe-area-inset-top))] pb-[max(0.75rem,env(safe-area-inset-bottom))]"
+          onClick={() => setLightboxMedia(null)}
         >
-          <div className="absolute top-4 end-4 flex items-center gap-2">
-            <button
-              type="button"
+          <div
+            className="flex items-center justify-between gap-2 px-4 py-2 shrink-0"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="text-white text-sm font-bold truncate min-w-0">
+              {lightboxMedia.title || ''}
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setLightboxZoom((z) => (z >= 2.5 ? 1 : Number((z + 0.75).toFixed(2))))}
+                className="min-h-[42px] min-w-[42px] px-2.5 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-bold flex items-center justify-center gap-1"
+                aria-label="Zoom"
+              >
+                {lightboxZoom > 1 ? <ZoomOut className="w-4 h-4" /> : <ZoomIn className="w-4 h-4" />}
+                <span className="font-mono">{lightboxZoom}x</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  void handleDownload('lightbox', lightboxMedia.url, 'wavelink-photo')
+                }
+                className="min-h-[42px] px-3.5 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-bold flex items-center gap-1.5"
+              >
+                <Download className="w-4 h-4" />
+                <span className="hidden sm:inline">{mobileCopy.downloadMedia}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setLightboxMedia(null)}
+                className="min-h-[42px] min-w-[42px] rounded-xl bg-white/15 hover:bg-white/25 text-white flex items-center justify-center"
+                aria-label="Close"
+              >
+                <X className="w-6 h-6" />
+              </button>
+            </div>
+          </div>
+          <div className="flex-1 overflow-auto grid place-items-center p-3 sm:p-6">
+            <img
+              src={lightboxMedia.url}
+              alt={lightboxMedia.title || 'Full resolution preview'}
               onClick={(e) => {
                 e.stopPropagation();
-                void handleDownload('lightbox', lightboxImage, 'wavelink-photo');
+                setLightboxZoom((z) => (z > 1 ? 1 : 2));
               }}
-              className="min-h-[44px] px-4 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-bold flex items-center gap-1.5"
-            >
-              <Download className="w-4 h-4" />
-              <span>{mobileCopy.downloadMedia}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setLightboxImage(null)}
-              className="min-h-[44px] min-w-[44px] rounded-xl bg-white/15 text-white flex items-center justify-center"
-              aria-label="Close"
-            >
-              <X className="w-6 h-6" />
-            </button>
+              style={
+                lightboxZoom > 1
+                  ? lightboxMedia.isAvatar
+                    ? {
+                        width: `${Math.round(300 * lightboxZoom)}px`,
+                        height: `${Math.round(300 * lightboxZoom)}px`,
+                        maxWidth: 'none',
+                        maxHeight: 'none',
+                      }
+                    : {
+                        width: `${Math.round(92 * lightboxZoom)}vw`,
+                        maxWidth: 'none',
+                        maxHeight: 'none',
+                      }
+                  : undefined
+              }
+              className={`object-contain transition-all duration-200 ${
+                lightboxZoom > 1 ? 'cursor-zoom-out' : 'cursor-zoom-in'
+              } ${
+                lightboxMedia.isAvatar
+                  ? lightboxZoom === 1
+                    ? 'w-[min(82vw,340px)] h-[min(82vw,340px)] rounded-3xl border-2 border-white/25 shadow-2xl'
+                    : 'rounded-3xl border-2 border-white/25 shadow-2xl'
+                  : lightboxZoom === 1
+                    ? 'min-w-[min(88vw,340px)] max-w-[95vw] max-h-[82vh] rounded-xl shadow-2xl'
+                    : 'rounded-xl shadow-2xl'
+              }`}
+            />
           </div>
-          <img
-            src={lightboxImage}
-            alt="Full resolution preview"
-            className="max-w-full max-h-full object-contain rounded-lg"
-            onClick={(e) => e.stopPropagation()}
-          />
         </div>
       ) : null}
     </div>

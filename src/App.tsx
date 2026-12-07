@@ -100,6 +100,7 @@ export default function App() {
           rogerBeep: parsed.rogerBeep ?? true,
           speakerGain: typeof parsed.speakerGain === 'number' ? parsed.speakerGain : 1.6,
           openMic: Boolean(parsed.openMic),
+          voxEnabled: Boolean(parsed.voxEnabled),
           audioQuality: parsed.audioQuality ?? 'high',
         };
       }
@@ -113,6 +114,7 @@ export default function App() {
       rogerBeep: true,
       speakerGain: 1.6,
       openMic: false,
+      voxEnabled: false,
       audioQuality: 'high',
     };
   });
@@ -297,75 +299,78 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
-      {/* Top Bar Contract: Brand wordmark — Desktop nav links — Primary action */}
-      <header className="sticky top-0 z-30 h-[52px] bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 px-4 lg:px-8 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => setSettingsOpen(true)}
-            className="w-8 h-8 rounded-full overflow-hidden bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center shrink-0"
-            aria-label={mobileCopy.avatarTitle}
-          >
-            {avatarDataUrl ? (
-              <img src={avatarDataUrl} alt={deviceName} className="w-full h-full object-cover" />
-            ) : (
-              <User className="w-4 h-4 text-slate-500" />
-            )}
-          </button>
-          <span className="text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0">
-            {t.brand}
-          </span>
-        </div>
-
-        <nav className="hidden lg:flex items-center gap-5 text-sm font-medium text-slate-600 dark:text-slate-400">
-          {navItems.map((item) => (
+    <div className="min-h-screen overflow-x-clip bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
+      {/* Top Bar Contract: Safe-area aware mobile header + desktop nav */}
+      <header className="sticky top-0 z-30 w-full pt-safe bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800">
+        <div className="min-h-[54px] max-w-7xl mx-auto w-full px-3 sm:px-4 lg:px-8 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0 flex-1 lg:flex-initial">
             <button
-              key={item.id}
               type="button"
-              onClick={() => setActiveTab(item.id)}
-              className={`py-1 transition-colors whitespace-nowrap shrink-0 ${
-                activeTab === item.id
-                  ? 'text-orange-600 font-bold border-b-2 border-orange-600'
-                  : 'hover:text-slate-900 dark:hover:text-slate-100'
-              }`}
+              onClick={() => setSettingsOpen(true)}
+              className="w-9 h-9 rounded-full overflow-hidden bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center shrink-0"
+              aria-label={mobileCopy.avatarTitle}
             >
-              {item.label}
+              {avatarDataUrl ? (
+                <img src={avatarDataUrl} alt={deviceName} className="w-full h-full object-cover" />
+              ) : (
+                <User className="w-4 h-4 text-slate-500" />
+              )}
             </button>
-          ))}
-        </nav>
+            <span className="text-base sm:text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100 truncate">
+              {t.brand}
+            </span>
+          </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          {isLinkReady ? (
-            <div className="flex items-center gap-1 font-mono text-xs font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
-              <Clock className="w-3.5 h-3.5" />
-              <span>{formatDuration(intercom.sessionElapsedSec)}</span>
-            </div>
-          ) : null}
-          <PWAInstallButton
-            variant="header"
-            label={mobileCopy.installBtn}
-            iosLabel={mobileCopy.iosInstallBtn}
-            iosTitle={mobileCopy.iosTitle}
-            iosSteps={mobileCopy.iosSteps}
-            closeLabel={mobileCopy.closeLabel}
-          />
-          <button
-            type="button"
-            onClick={() => setSettingsOpen(true)}
-            className="min-h-[38px] min-w-[38px] rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 flex items-center justify-center shrink-0"
-            aria-label={mobileCopy.avatarTitle}
-          >
-            <Settings className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setScreenLocked(true)}
-            className="min-h-[38px] px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
-          >
-            <Lock className="w-3.5 h-3.5" />
-            <span>{t.security.screenLock}</span>
-          </button>
+          <nav className="hidden lg:flex items-center gap-5 text-sm font-medium text-slate-600 dark:text-slate-400">
+            {navItems.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                className={`py-1 transition-colors whitespace-nowrap shrink-0 ${
+                  activeTab === item.id
+                    ? 'text-orange-600 font-bold border-b-2 border-orange-600'
+                    : 'hover:text-slate-900 dark:hover:text-slate-100'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </nav>
+
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {isLinkReady ? (
+              <div className="flex items-center gap-1 font-mono text-[11px] sm:text-xs font-bold text-emerald-700 dark:text-emerald-400 tabular-nums whitespace-nowrap">
+                <Clock className="w-3.5 h-3.5 shrink-0" />
+                <span>{formatDuration(intercom.sessionElapsedSec)}</span>
+              </div>
+            ) : null}
+            <PWAInstallButton
+              variant="header"
+              label={mobileCopy.installBtn}
+              iosLabel={mobileCopy.iosInstallBtn}
+              iosTitle={mobileCopy.iosTitle}
+              iosSteps={mobileCopy.iosSteps}
+              closeLabel={mobileCopy.closeLabel}
+            />
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              className="min-h-[38px] min-w-[38px] rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 flex items-center justify-center shrink-0"
+              aria-label={mobileCopy.avatarTitle}
+            >
+              <Settings className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setScreenLocked(true)}
+              aria-label={t.security.screenLock}
+              className="min-h-[38px] min-w-[38px] px-2 sm:px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <Lock className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden sm:inline">{t.security.screenLock}</span>
+            </button>
+          </div>
         </div>
       </header>
 
@@ -433,10 +438,10 @@ export default function App() {
       ) : null}
 
       {/* Main Content Area */}
-      <main className="flex-1 w-full max-w-7xl mx-auto px-4 lg:px-8 pt-4 pb-24 lg:pb-8">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      <main className="flex-1 w-full max-w-7xl mx-auto px-3 sm:px-4 lg:px-8 pt-3 sm:pt-4 pb-24 lg:pb-8 min-w-0">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-6 items-start">
           {/* Primary Column */}
-          <div className="lg:col-span-8 lg:col-start-3">
+          <div className="lg:col-span-8 lg:col-start-3 min-w-0">
             {activeTab === 'radio' ? (
               <RadioTransceiverPanel
                 t={t}
@@ -488,7 +493,18 @@ export default function App() {
                 onToggleVideoCall={intercom.toggleVideoCall}
                 onFlipCallCamera={intercom.flipCallCamera}
                 onToggleOpenMic={() =>
-                  setAudioSettings((prev) => ({ ...prev, openMic: !prev.openMic }))
+                  setAudioSettings((prev) => ({
+                    ...prev,
+                    openMic: !prev.openMic,
+                    voxEnabled: !prev.openMic ? false : prev.voxEnabled,
+                  }))
+                }
+                onToggleVox={() =>
+                  setAudioSettings((prev) => ({
+                    ...prev,
+                    voxEnabled: !prev.voxEnabled,
+                    openMic: !prev.voxEnabled ? false : prev.openMic,
+                  }))
                 }
                 onConnect={intercom.connect}
                 onDisconnect={() => {

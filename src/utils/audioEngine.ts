@@ -227,6 +227,105 @@ export function playCallInviteRingtone(): void {
   }
 }
 
+// G.711 mu-law companding cuts relay PCM packet size by 50% (1 byte/sample) for weak cellular networks
+const MULAW_BIAS = 0x84;
+const MULAW_CLIP = 32635;
+
+export function encodeMuLawSample(sample: number): number {
+  let s = sample < -32768 ? -32768 : sample > 32767 ? 32767 : sample | 0;
+  let sign = 0;
+  if (s < 0) {
+    sign = 0x80;
+    s = -s;
+  }
+  if (s > MULAW_CLIP) s = MULAW_CLIP;
+  s += MULAW_BIAS;
+
+  let exponent = 7;
+  for (let expMask = 0x4000; (s & expMask) === 0 && exponent > 0; exponent--, expMask >>= 1) {
+    // find highest set bit
+  }
+  const mantissa = (s >> (exponent + 3)) & 0x0f;
+  return (~(sign | (exponent << 4) | mantissa)) & 0xff;
+}
+
+export function decodeMuLawSample(uVal: number): number {
+  const u = (~uVal) & 0xff;
+  const sign = u & 0x80;
+  const exponent = (u >> 4) & 0x07;
+  const mantissa = u & 0x0f;
+  let sample = ((mantissa << 3) + MULAW_BIAS) << exponent;
+  sample -= MULAW_BIAS;
+  return sign !== 0 ? -sample : sample;
+}
+
+export function encodeMuLawBuffer(samples: Float32Array | number[]): Uint8Array {
+  const out = new Uint8Array(samples.length);
+  for (let i = 0; i < samples.length; i++) {
+    const clamped = Math.max(-1, Math.min(1, samples[i] ?? 0));
+    const int16 = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+    out[i] = encodeMuLawSample(int16);
+  }
+  return out;
+}
+
+export function decodeMuLawToFloat32(bytes: Uint8Array): Float32Array<ArrayBuffer> {
+  const out = new Float32Array(new ArrayBuffer(bytes.length * 4));
+  for (let i = 0; i < bytes.length; i++) {
+    out[i] = decodeMuLawSample(bytes[i]) / 32768;
+  }
+  return out;
+}
+
+export interface VoxDetectorState {
+  noiseFloor: number;
+  speaking: boolean;
+  aboveCount: number;
+  lastVoiceAt: number;
+}
+
+export function createVoxDetectorState(): VoxDetectorState {
+  return {
+    noiseFloor: 0.01,
+    speaking: false,
+    aboveCount: 0,
+    lastVoiceAt: 0,
+  };
+}
+
+export function stepVoxDetector(
+  state: VoxDetectorState,
+  rms: number,
+  nowMs: number,
+  hangoverMs = 950,
+): boolean {
+  if (!state.speaking) {
+    state.noiseFloor = Math.max(0.004, Math.min(0.04, state.noiseFloor * 0.94 + rms * 0.06));
+  }
+  const startThreshold = Math.max(0.02, state.noiseFloor * 2.5);
+  const holdThreshold = startThreshold * 0.62;
+
+  if (!state.speaking) {
+    if (rms >= startThreshold) {
+      state.aboveCount += 1;
+      if (state.aboveCount >= 2) {
+        state.speaking = true;
+        state.lastVoiceAt = nowMs;
+      }
+    } else {
+      state.aboveCount = 0;
+    }
+  } else {
+    if (rms >= holdThreshold) {
+      state.lastVoiceAt = nowMs;
+    } else if (nowMs - state.lastVoiceAt >= hangoverMs) {
+      state.speaking = false;
+      state.aboveCount = 0;
+    }
+  }
+  return state.speaking;
+}
+
 export function preferHighQualityOpus(sdp: string, quality: AudioQuality = 'high'): string {
   const lines = sdp.split('\r\n');
   let opusPayload: string | null = null;
@@ -239,13 +338,16 @@ export function preferHighQualityOpus(sdp: string, quality: AudioQuality = 'high
   }
   if (!opusPayload) return sdp;
 
-  const bitrate = quality === 'ultra' ? 128000 : quality === 'standard' ? 40000 : 80000;
+  // Enable In-Band FEC & DTX on standard/high so weak cellular links keep crisp voice with minimal packet loss
+  const bitrate = quality === 'ultra' ? 96000 : quality === 'standard' ? 24000 : 48000;
+  const usedtx = quality === 'ultra' ? 0 : 1;
+  const fmtpValue = `minptime=10;ptime=20;useinbandfec=1;usedtx=${usedtx};maxaveragebitrate=${bitrate}`;
   const fmtpPrefix = `a=fmtp:${opusPayload}`;
   let replaced = false;
   const updated = lines.map((line) => {
     if (line.startsWith(fmtpPrefix)) {
       replaced = true;
-      return `${fmtpPrefix} minptime=10;useinbandfec=1;usedtx=0;maxaveragebitrate=${bitrate}`;
+      return `${fmtpPrefix} ${fmtpValue}`;
     }
     return line;
   });
@@ -253,13 +355,10 @@ export function preferHighQualityOpus(sdp: string, quality: AudioQuality = 'high
   if (!replaced) {
     const rtpmapIndex = updated.findIndex((l) => l.startsWith(`a=rtpmap:${opusPayload}`));
     if (rtpmapIndex !== -1) {
-      updated.splice(
-        rtpmapIndex + 1,
-        0,
-        `${fmtpPrefix} minptime=10;useinbandfec=1;usedtx=0;maxaveragebitrate=${bitrate}`,
-      );
+      updated.splice(rtpmapIndex + 1, 0, `${fmtpPrefix} ${fmtpValue}`);
     }
   }
 
   return updated.join('\r\n');
 }
+

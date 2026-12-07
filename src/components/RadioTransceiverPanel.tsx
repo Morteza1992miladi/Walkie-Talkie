@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  AudioLines,
   BellRing,
   Camera,
   CheckCircle2,
@@ -164,6 +165,7 @@ interface RadioTransceiverPanelProps {
   onToggleVideoCall: () => Promise<void>;
   onFlipCallCamera: () => Promise<void>;
   onToggleOpenMic: () => void;
+  onToggleVox: () => void;
   onConnect: (code: string, pass: string, mode: TransportMode) => Promise<boolean>;
   onDisconnect: () => void;
   onStartTalking: () => Promise<void>;
@@ -263,6 +265,7 @@ export function RadioTransceiverPanel({
   onToggleVideoCall,
   onFlipCallCamera,
   onToggleOpenMic,
+  onToggleVox,
   onConnect,
   onDisconnect,
   onStartTalking,
@@ -413,7 +416,7 @@ export function RadioTransceiverPanel({
       }
       setInternetStatus('checking');
       const controller = new AbortController();
-      const timeoutId = window.setTimeout(() => controller.abort(), 3500);
+      const timeoutId = window.setTimeout(() => controller.abort(), 7500);
       try {
         await Promise.any([
           fetch('https://relay.primal.net', {
@@ -447,7 +450,7 @@ export function RadioTransceiverPanel({
 
     setInternetStatus('checking');
     const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 3500);
+    const timeoutId = window.setTimeout(() => controller.abort(), 7500);
     try {
       const resp = await fetch(resolveApiUrl('/api/health'), {
         cache: 'no-store',
@@ -937,10 +940,11 @@ export function RadioTransceiverPanel({
       const digitalCropZoom =
         cameraSettings.lensMode === 'wide' ? 1 : Math.max(1, effectiveZoom / appliedHwZoom);
       const desired = getDesiredResolution(activeResolutionPreset, 'capture');
+      const captureDim = activeResolutionPreset === '4k' ? desired.maxCaptureDim : Math.min(1600, desired.maxCaptureDim);
       const dataUrl = await compressVideoFrameToDataUrl(
         camVideoRef.current,
-        desired.maxCaptureDim,
-        0.92,
+        captureDim,
+        0.84,
         digitalCropZoom,
       );
       if (firedPulseTorch) {
@@ -1229,7 +1233,7 @@ export function RadioTransceiverPanel({
     setMediaSendError(null);
     setQuickMediaBusy(true);
     try {
-      const dataUrl = await compressFileToDataUrl(file, 1920, 0.9);
+      const dataUrl = await compressFileToDataUrl(file, 1280, 0.78);
       await onSendQuickPhoto(dataUrl, undefined, activeTargetPeerId);
     } catch {
       setMediaSendError(mobileCopy.videoTooLarge);
@@ -1342,7 +1346,7 @@ export function RadioTransceiverPanel({
         <button
           type="button"
           onClick={() => onSelectMode('internet')}
-          className={`min-h-[54px] px-2.5 py-2 rounded-2xl border text-start flex items-center gap-2 transition-all duration-150 active:scale-[0.98] ${
+          className={`min-w-0 overflow-hidden min-h-[54px] px-2.5 py-2 rounded-2xl border text-start flex items-center gap-2 transition-all duration-150 active:scale-[0.98] ${
             mode === 'internet'
               ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900 dark:border-slate-100 shadow-sm'
               : 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
@@ -1378,7 +1382,7 @@ export function RadioTransceiverPanel({
             setRadarExpanded(true);
             onRescanRadar();
           }}
-          className={`min-h-[54px] px-2.5 py-2 rounded-2xl border text-start flex items-center gap-2 transition-all duration-150 active:scale-[0.98] ${
+          className={`min-w-0 overflow-hidden min-h-[54px] px-2.5 py-2 rounded-2xl border text-start flex items-center gap-2 transition-all duration-150 active:scale-[0.98] ${
             mode === 'hotspot'
               ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900 dark:border-slate-100 shadow-sm'
               : 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
@@ -1460,7 +1464,7 @@ export function RadioTransceiverPanel({
               )}
 
               <div className="grid grid-cols-2 gap-2">
-                <label className="flex flex-col gap-1">
+                <label className="flex flex-col gap-1 min-w-0">
                   <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-400 truncate">
                     {mobileCopy.internetChannelLabel}
                   </span>
@@ -1470,14 +1474,14 @@ export function RadioTransceiverPanel({
                     onChange={(e) => setInputChannel(normalizeAsciiDigits(e.target.value).toUpperCase())}
                     placeholder={t.connection.channelPlaceholder}
                     required
-                    className="min-h-[40px] px-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
+                    className="w-full min-w-0 min-h-[40px] px-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
                   />
                 </label>
-                <label className="flex flex-col gap-1">
+                <label className="flex flex-col gap-1 min-w-0">
                   <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-400 truncate">
                     {mobileCopy.internetPassLabel}
                   </span>
-                  <div className="relative flex items-center">
+                  <div className="relative flex items-center min-w-0">
                     <input
                       type={showPass ? 'text' : 'password'}
                       value={inputPass}
@@ -1485,7 +1489,7 @@ export function RadioTransceiverPanel({
                       placeholder={t.connection.passcodePlaceholder}
                       required
                       minLength={4}
-                      className="w-full min-h-[40px] px-2.5 pe-9 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
+                      className="w-full min-w-0 min-h-[40px] px-2.5 pe-9 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-600"
                     />
                     <button
                       type="button"
@@ -1508,7 +1512,7 @@ export function RadioTransceiverPanel({
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="submit"
-                  disabled={connectionState === 'connecting' || internetStatus === 'offline'}
+                  disabled={connectionState === 'connecting'}
                   className="flex-1 min-h-[42px] px-3 py-1.5 rounded-xl bg-orange-600 hover:bg-orange-700 active:scale-[0.98] disabled:opacity-50 text-white font-bold text-xs flex items-center justify-center gap-1.5 transition-all whitespace-nowrap shrink-0"
                 >
                   <Globe className="w-3.5 h-3.5" />
@@ -1639,7 +1643,7 @@ export function RadioTransceiverPanel({
               {hotspotSubTab === 'lan-group' ? (
                 <form onSubmit={handleSubmitConnect} className="flex flex-col gap-2.5 pt-1">
                   <div className="grid grid-cols-2 gap-2">
-                    <label className="flex flex-col gap-1">
+                    <label className="flex flex-col gap-1 min-w-0">
                       <span className="text-[11px] font-semibold text-slate-300 truncate">
                         {mobileCopy.hotspotLanGroupLabel}
                       </span>
@@ -1649,14 +1653,14 @@ export function RadioTransceiverPanel({
                         onChange={(e) => setInputChannel(normalizeAsciiDigits(e.target.value).toUpperCase())}
                         placeholder="WIFI-01"
                         required
-                        className="min-h-[40px] px-2.5 rounded-xl bg-slate-950 border border-slate-700 font-mono text-xs font-semibold text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                        className="w-full min-w-0 min-h-[40px] px-2.5 rounded-xl bg-slate-950 border border-slate-700 font-mono text-xs font-semibold text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
                       />
                     </label>
-                    <label className="flex flex-col gap-1">
+                    <label className="flex flex-col gap-1 min-w-0">
                       <span className="text-[11px] font-semibold text-slate-300 truncate">
                         {mobileCopy.hotspotLanPinLabel}
                       </span>
-                      <div className="relative flex items-center">
+                      <div className="relative flex items-center min-w-0">
                         <input
                           type={showPass ? 'text' : 'password'}
                           value={inputPass}
@@ -1664,7 +1668,7 @@ export function RadioTransceiverPanel({
                           placeholder={t.connection.passcodePlaceholder}
                           required
                           minLength={4}
-                          className="w-full min-h-[40px] px-2.5 pe-9 rounded-xl bg-slate-950 border border-slate-700 font-mono text-xs text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                          className="w-full min-w-0 min-h-[40px] px-2.5 pe-9 rounded-xl bg-slate-950 border border-slate-700 font-mono text-xs text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
                         />
                         <button
                           type="button"
@@ -1729,33 +1733,33 @@ export function RadioTransceiverPanel({
         )
       ) : (
         <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 px-3.5 py-2.5 flex flex-col gap-1.5">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0 flex-1">
               {avatarDataUrl ? (
                 <img
                   src={avatarDataUrl}
                   alt={deviceName}
-                  className="w-9 h-9 rounded-full object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+                  className="w-10 h-10 rounded-full object-cover border border-slate-200 dark:border-slate-700 shrink-0"
                 />
               ) : (
-                <div className="w-9 h-9 rounded-full bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-slate-600 dark:text-slate-300 shrink-0">
+                <div className="w-10 h-10 rounded-full bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-slate-600 dark:text-slate-300 shrink-0">
                   <User className="w-4 h-4" />
                 </div>
               )}
               <div className="flex flex-col min-w-0">
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1.5 min-w-0">
                   <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
                   <span className="font-mono font-bold text-xs text-slate-900 dark:text-slate-100 truncate">
                     {offlineConnected ? 'HOTSPOT-P2P' : channelCode}
                   </span>
                   <span aria-hidden="true" className="text-slate-400">·</span>
-                  <span className="inline-flex items-center gap-1 font-mono text-[11px] font-bold text-orange-600 tabular-nums">
+                  <span className="inline-flex items-center gap-1 font-mono text-[11px] font-bold text-orange-600 tabular-nums shrink-0">
                     <Clock className="w-3 h-3" />
                     {formatDuration(sessionElapsedSec)}
                   </span>
                 </div>
                 <div className="flex flex-wrap items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                  <span className="truncate">{deviceName}</span>
+                  <span className="truncate max-w-[140px] sm:max-w-none">{deviceName}</span>
                   <span aria-hidden="true">·</span>
                   <span>
                     {mode === 'hotspot' || offlineConnected ? 'Wi-Fi / Hotspot' : 'Internet'}
@@ -2057,7 +2061,7 @@ export function RadioTransceiverPanel({
       ) : null}
 
       {/* Ergonomic Handset Transceiver Deck */}
-      <section className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 flex flex-col items-center gap-3.5">
+      <section className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 p-3 sm:p-5 flex flex-col items-center gap-3.5">
         {/* Acoustic Grille Status + Pocket Lock + Quick Camera */}
         <div className="w-full flex items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-2 font-bold text-slate-800 dark:text-slate-200 min-w-0">
@@ -2065,9 +2069,11 @@ export function RadioTransceiverPanel({
               className={`w-4 h-4 shrink-0 ${
                 isTalking || audioSettings.openMic
                   ? 'text-orange-600'
-                  : receivingFrom
-                    ? 'text-emerald-600'
-                    : 'text-slate-400'
+                  : audioSettings.voxEnabled
+                    ? 'text-amber-500 animate-pulse'
+                    : receivingFrom
+                      ? 'text-emerald-600'
+                      : 'text-slate-400'
               }`}
             />
             <span className="truncate">
@@ -2075,9 +2081,13 @@ export function RadioTransceiverPanel({
                 ? `${t.radio.receivingFrom} ${receivingFrom}`
                 : audioSettings.openMic
                   ? mobileCopy.phoneCallActive
-                  : isTalking
-                    ? t.radio.transmitting
-                    : t.radio.standby}
+                  : audioSettings.voxEnabled
+                    ? isTalking
+                      ? mobileCopy.voxSpeaking
+                      : mobileCopy.voxListening
+                    : isTalking
+                      ? t.radio.transmitting
+                      : t.radio.standby}
             </span>
           </div>
 
@@ -2103,37 +2113,62 @@ export function RadioTransceiverPanel({
                   ? 'bg-orange-500'
                   : receivingFrom
                     ? 'bg-emerald-400'
-                    : 'bg-slate-700'
+                    : audioSettings.voxEnabled
+                      ? 'bg-amber-500/70'
+                      : 'bg-slate-700'
               }`}
               style={{ height: `${Math.max(12, level)}%` }}
             />
           ))}
         </div>
 
-        {/* Thumb-Zone Call Deck: [1-Tap Phone Call] — [PTT Dial] — [Video Call + Wide / Macro Lenses] */}
-        <div className="w-full flex items-center justify-center gap-1.5 sm:gap-4 py-1">
-          {/* Side Action 1: One-Tap Bidirectional Phone Call Toggle */}
-          <button
-            type="button"
-            disabled={!isLinkReady}
-            onClick={() => {
-              triggerHaptic(30);
-              onToggleOpenMic();
-            }}
-            className={`w-[60px] sm:w-[76px] min-h-[88px] px-1.5 py-2 rounded-2xl border flex flex-col items-center justify-center gap-1.5 text-center transition-all active:scale-95 disabled:opacity-40 shrink-0 ${
-              audioSettings.openMic
-                ? 'bg-emerald-600 border-emerald-400 text-white shadow-lg shadow-emerald-600/30'
-                : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100 hover:bg-slate-200 dark:hover:bg-slate-700'
-            }`}
-          >
-            <PhoneCall className="w-5 h-5 sm:w-6 sm:h-6 shrink-0" />
-            <span className="text-[10px] sm:text-[11px] font-bold leading-tight">
-              {audioSettings.openMic ? mobileCopy.phoneCallActive : mobileCopy.phoneCallLabel}
-            </span>
-          </button>
+        {/* Thumb-Zone Call Deck: [Phone Call + VOX Auto-Voice] — [PTT Dial] — [Video Call + Wide / Macro Lenses] */}
+        <div className="w-full flex items-center justify-center gap-1 sm:gap-4 py-1">
+          {/* Side Action 1: Stacked One-Tap Bidirectional Phone Call + Auto Voice (VOX) */}
+          <div className="w-[60px] min-[380px]:w-[68px] sm:w-[86px] flex flex-col gap-1.5 shrink-0">
+            <button
+              type="button"
+              disabled={!isLinkReady}
+              onClick={() => {
+                triggerHaptic(30);
+                onToggleOpenMic();
+              }}
+              className={`w-full min-h-[44px] px-1.5 py-1.5 rounded-xl border flex flex-col items-center justify-center gap-0.5 text-center transition-all active:scale-95 disabled:opacity-40 ${
+                audioSettings.openMic
+                  ? 'bg-emerald-600 border-emerald-400 text-white shadow-lg shadow-emerald-600/30'
+                  : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100 hover:bg-slate-200 dark:hover:bg-slate-700'
+              }`}
+            >
+              <PhoneCall className="w-4 h-4 shrink-0" />
+              <span className="text-[9.5px] sm:text-[10.5px] font-bold leading-tight truncate max-w-full">
+                {audioSettings.openMic ? mobileCopy.phoneCallActive : mobileCopy.phoneCallLabel}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={!isLinkReady}
+              onClick={() => {
+                triggerHaptic(25);
+                onToggleVox();
+              }}
+              className={`w-full min-h-[44px] px-1.5 py-1.5 rounded-xl border flex flex-col items-center justify-center gap-0.5 text-center transition-all active:scale-95 disabled:opacity-40 ${
+                audioSettings.voxEnabled && isTalking
+                  ? 'bg-orange-600 border-orange-400 text-white shadow-lg shadow-orange-600/30'
+                  : audioSettings.voxEnabled
+                    ? 'bg-amber-500 border-amber-300 text-slate-950 shadow-md shadow-amber-500/25'
+                    : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100 hover:bg-slate-200 dark:hover:bg-slate-700'
+              }`}
+            >
+              <AudioLines className={`w-4 h-4 shrink-0 ${audioSettings.voxEnabled ? 'animate-pulse' : ''}`} />
+              <span className="text-[9.5px] sm:text-[10.5px] font-bold leading-tight truncate max-w-full">
+                {mobileCopy.voxLabel}
+              </span>
+            </button>
+          </div>
 
           {/* Center: Machined Concentric PTT Dial */}
-          <div className="relative w-[124px] h-[124px] sm:w-40 sm:h-40 flex items-center justify-center shrink-0">
+          <div className="relative w-[96px] h-[96px] min-[380px]:w-[108px] min-[380px]:h-[108px] sm:w-40 sm:h-40 flex items-center justify-center shrink-0">
             <svg
               viewBox="0 0 200 200"
               className="absolute inset-0 w-full h-full pointer-events-none"
@@ -2158,7 +2193,9 @@ export function RadioTransceiverPanel({
                   className={
                     isTalking || audioSettings.openMic
                       ? 'stroke-orange-500'
-                      : 'stroke-slate-300 dark:stroke-slate-700'
+                      : audioSettings.voxEnabled
+                        ? 'stroke-amber-400'
+                        : 'stroke-slate-300 dark:stroke-slate-700'
                   }
                   strokeWidth={deg % 90 === 0 ? '2.5' : '1.5'}
                   strokeLinecap="round"
@@ -2169,20 +2206,27 @@ export function RadioTransceiverPanel({
             <button
               type="button"
               disabled={!isLinkReady}
-              onPointerDown={() => {
+              onPointerDown={(e) => {
                 if (isLinkReady && !audioSettings.openMic) {
+                  try {
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                  } catch {
+                    // ignore unsupported pointer capture
+                  }
                   triggerHaptic(25);
                   void onStartTalking();
                 }
               }}
-              onPointerUp={() => {
-                if (!audioSettings.openMic && isTalking) {
-                  triggerHaptic([12, 24]);
-                  onStopTalking();
+              onPointerUp={(e) => {
+                try {
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                  }
+                } catch {
+                  // ignore
                 }
-              }}
-              onPointerLeave={() => {
-                if (!audioSettings.openMic && isTalking) {
+                if (!audioSettings.openMic) {
+                  triggerHaptic([12, 24]);
                   onStopTalking();
                 }
               }}
@@ -2191,23 +2235,32 @@ export function RadioTransceiverPanel({
                   onStopTalking();
                 }
               }}
-              className={`relative w-[104px] h-[104px] sm:w-[132px] sm:h-[132px] rounded-full flex flex-col items-center justify-center gap-1 select-none touch-none transition-transform duration-150 border-4 ${
+              onLostPointerCapture={() => {
+                if (!audioSettings.openMic) {
+                  onStopTalking();
+                }
+              }}
+              className={`relative w-[82px] h-[82px] min-[380px]:w-[92px] min-[380px]:h-[92px] sm:w-[132px] sm:h-[132px] rounded-full flex flex-col items-center justify-center gap-1 select-none touch-none transition-transform duration-150 border-4 ${
                 !isLinkReady
                   ? 'bg-slate-200 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-400 cursor-not-allowed'
                   : audioSettings.openMic
                     ? 'bg-emerald-600 border-emerald-300 text-white shadow-2xl shadow-emerald-600/30'
                     : isTalking
                       ? 'bg-orange-600 border-orange-300 dark:border-orange-400 text-white scale-95 shadow-2xl shadow-orange-600/35'
-                      : 'bg-slate-900 dark:bg-slate-100 border-slate-700 dark:border-slate-300 text-white dark:text-slate-900 hover:scale-[1.02] active:scale-95 shadow-xl'
+                      : audioSettings.voxEnabled
+                        ? 'bg-slate-900 dark:bg-slate-100 border-amber-400 text-white dark:text-slate-900 hover:scale-[1.02] active:scale-95 shadow-xl'
+                        : 'bg-slate-900 dark:bg-slate-100 border-slate-700 dark:border-slate-300 text-white dark:text-slate-900 hover:scale-[1.02] active:scale-95 shadow-xl'
               }`}
             >
-              <Mic className="w-7 h-7 sm:w-9 sm:h-9" />
-              <span className="text-[10px] sm:text-[11px] font-bold px-1.5 text-center leading-tight">
+              <Mic className="w-6 h-6 sm:w-9 sm:h-9" />
+              <span className="text-[9.5px] sm:text-[11px] font-bold px-1.5 text-center leading-tight">
                 {audioSettings.openMic
                   ? mobileCopy.phoneCallActive
                   : isTalking
                     ? t.radio.transmitting
-                    : t.radio.holdToTalk}
+                    : audioSettings.voxEnabled
+                      ? mobileCopy.voxLabel
+                      : t.radio.holdToTalk}
               </span>
             </button>
           </div>
@@ -2221,26 +2274,26 @@ export function RadioTransceiverPanel({
                 triggerHaptic(30);
                 void onToggleVideoCall();
               }}
-              className={`w-[60px] sm:w-[74px] min-h-[88px] px-1.5 py-2 rounded-2xl border flex flex-col items-center justify-center gap-1.5 text-center transition-all active:scale-95 disabled:opacity-40 ${
+              className={`w-[50px] min-[380px]:w-[56px] sm:w-[74px] min-h-[94px] px-1 py-2 rounded-2xl border flex flex-col items-center justify-center gap-1.5 text-center transition-all active:scale-95 disabled:opacity-40 ${
                 isVideoCallActive
                   ? 'bg-orange-600 border-orange-400 text-white shadow-lg shadow-orange-600/30'
                   : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100 hover:bg-slate-200 dark:hover:bg-slate-700'
               }`}
             >
               {isVideoCallActive ? <VideoOff className="w-5 h-5 sm:w-6 sm:h-6 shrink-0" /> : <Video className="w-5 h-5 sm:w-6 sm:h-6 shrink-0" />}
-              <span className="text-[10px] sm:text-[11px] font-bold leading-tight">
+              <span className="text-[9.5px] sm:text-[11px] font-bold leading-tight">
                 {isVideoCallActive ? mobileCopy.videoCallStop : mobileCopy.videoCallStart}
               </span>
             </button>
 
-            <div className="flex flex-col gap-1 justify-between min-h-[88px]">
+            <div className="flex flex-col gap-1 justify-between min-h-[94px]">
               <button
                 type="button"
                 onClick={() => {
                   triggerHaptic(15);
                   handleToggleWideLens();
                 }}
-                className={`min-h-[28px] w-[64px] sm:w-[80px] px-1.5 py-0.5 rounded-lg border text-[10px] font-bold flex items-center justify-center gap-1 leading-tight transition-all active:scale-95 ${
+                className={`min-h-[29px] w-[50px] min-[380px]:w-[56px] sm:w-[80px] px-1 py-0.5 rounded-lg border text-[9.5px] sm:text-[10px] font-bold flex items-center justify-center gap-0.5 leading-tight transition-all active:scale-95 ${
                   cameraSettings.lensMode === 'wide'
                     ? 'bg-orange-600 border-orange-400 text-white shadow-sm'
                     : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-600 text-slate-900 dark:text-slate-100 hover:border-orange-500'
@@ -2255,7 +2308,7 @@ export function RadioTransceiverPanel({
                   triggerHaptic(15);
                   handleSelectLensMode('standard');
                 }}
-                className={`min-h-[28px] w-[64px] sm:w-[80px] px-1.5 py-0.5 rounded-lg border text-[10px] font-bold flex items-center justify-center gap-1 leading-tight transition-all active:scale-95 ${
+                className={`min-h-[29px] w-[50px] min-[380px]:w-[56px] sm:w-[80px] px-1 py-0.5 rounded-lg border text-[9.5px] sm:text-[10px] font-bold flex items-center justify-center gap-0.5 leading-tight transition-all active:scale-95 ${
                   cameraSettings.lensMode === 'standard'
                     ? 'bg-orange-600 border-orange-400 text-white shadow-sm'
                     : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-600 text-slate-900 dark:text-slate-100 hover:border-orange-500'
@@ -2269,7 +2322,7 @@ export function RadioTransceiverPanel({
                   triggerHaptic(15);
                   handleToggleMacroLens();
                 }}
-                className={`min-h-[28px] w-[64px] sm:w-[80px] px-1.5 py-0.5 rounded-lg border text-[10px] font-bold flex items-center justify-center gap-1 leading-tight transition-all active:scale-95 ${
+                className={`min-h-[29px] w-[50px] min-[380px]:w-[56px] sm:w-[80px] px-1 py-0.5 rounded-lg border text-[9.5px] sm:text-[10px] font-bold flex items-center justify-center gap-0.5 leading-tight transition-all active:scale-95 ${
                   cameraSettings.lensMode === 'macro'
                     ? 'bg-orange-600 border-orange-400 text-white shadow-sm'
                     : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-600 text-slate-900 dark:text-slate-100 hover:border-orange-500'
@@ -2333,10 +2386,10 @@ export function RadioTransceiverPanel({
                         <img
                           src={peer.avatarDataUrl}
                           alt={peer.deviceName}
-                          className="w-5 h-5 rounded-full object-cover shrink-0"
+                          className="w-7 h-7 rounded-full object-cover border border-slate-300 dark:border-slate-600 shrink-0"
                         />
                       ) : (
-                        <User className="w-3.5 h-3.5 text-orange-500 shrink-0" />
+                        <User className="w-4 h-4 text-orange-500 shrink-0" />
                       )}
                       <span className="max-w-[120px] truncate">{peer.deviceName}</span>
                     </button>
@@ -2847,7 +2900,7 @@ export function RadioTransceiverPanel({
                     <img
                       src={peer.avatarDataUrl}
                       alt={peer.deviceName}
-                      className="w-8 h-8 rounded-full object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+                      className="w-11 h-11 rounded-full object-cover border-2 border-slate-200 dark:border-slate-700 shrink-0"
                     />
                   ) : peer.mode === 'hotspot' ? (
                     <Wifi className="w-4 h-4 text-orange-600 shrink-0" />

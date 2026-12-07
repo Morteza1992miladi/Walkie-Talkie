@@ -16,6 +16,9 @@ import type {
 import { decryptPayload, encryptPayload } from '../utils/crypto';
 import {
   attachRemoteAudioBoost,
+  createVoxDetectorState,
+  decodeMuLawToFloat32,
+  encodeMuLawBuffer,
   getAudioContext,
   getPcmAudioDestination,
   playCallInviteRingtone,
@@ -24,6 +27,7 @@ import {
   playSosAlertSound,
   preferHighQualityOpus,
   startSilentKeepAliveAudio,
+  stepVoxDetector,
   stopSilentKeepAliveAudio,
   unlockAudioPlayback,
   type RemoteAudioBoostHandle,
@@ -172,12 +176,15 @@ const HISTORY_STORAGE_KEY = 'wavelink_history';
 const STUN_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:global.stun.twilio.com:3478' },
   { urls: 'stun:stun.stunprotocol.org:3478' },
 ];
 
-const DATA_CHUNK_SIZE = 16000;
-const LARGE_MEDIA_CHUNK_BYTES = 32 * 1024; // 32KB binary slice (~44KB encrypted JSON) safe for WebRTC & Express WS
+const DATA_CHUNK_SIZE = 10_000;
+const RELAY_SINGLE_FRAME_MAX = 14_000;
+const LARGE_MEDIA_CHUNK_BYTES = 32 * 1024; // 32KB binary slice safe for WebRTC & Express WS
 
 function isNativeCapacitorOrigin(): boolean {
   if (typeof window === 'undefined') return false;
@@ -366,6 +373,15 @@ export function useIntercom({
   const analyserRef = useRef<AnalyserNode | null>(null);
   const spectrumRafRef = useRef<number | null>(null);
   const pingIntervalRef = useRef<number | null>(null);
+  const talkingPeersRef = useRef<Map<string, string>>(new Map());
+  const micPromiseRef = useRef<Promise<MediaStream | null> | null>(null);
+  const talkWantRef = useRef<boolean>(false);
+  const manualPttHeldRef = useRef<boolean>(false);
+  const voxMonitorTrackRef = useRef<MediaStreamTrack | null>(null);
+  const voxSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const voxAnalyserRef = useRef<AnalyserNode | null>(null);
+  const voxLoopTimerRef = useRef<number | null>(null);
+  const voxStateRef = useRef(createVoxDetectorState());
 
   const rememberSignalId = useCallback((id: string): boolean => {
     if (!id) return true;
@@ -535,38 +551,41 @@ export function useIntercom({
     }
   }, [myRadarId, rememberSignalId]);
 
-  const publishMqttEnvelope = useCallback(async (inner: Record<string, unknown>) => {
-    const mqtt = mqttRef.current;
-    const pid = myPeerIdRef.current;
-    if (!mqtt || !pid) return;
-    const { code, pass } = channelRef.current;
-    const isHello = inner.type === 'presence:hello';
-    const isLightRealtime =
-      inner.type === 'media:chunk' ||
-      inner.type === 'audio:pcm' ||
-      inner.type === 'video:frame' ||
-      inner.type === 'rtt:self';
-    const compactAvatar =
-      isHello && avatarRef.current && avatarRef.current.length <= 16_000
-        ? avatarRef.current
-        : undefined;
-    const enc = await encryptPayload(
-      code,
-      pass,
-      JSON.stringify({
-        ...inner,
-        fromPeerId: pid,
-        ...(isLightRealtime
-          ? {}
-          : {
-              fromRadarId: myRadarId,
-              deviceName: deviceNameRef.current,
-              ...(compactAvatar ? { avatarDataUrl: compactAvatar } : {}),
-            }),
-      }),
-    );
-    mqtt.publish(JSON.stringify({ from: pid, iv: enc.iv, ciphertext: enc.ciphertext }));
-  }, [myRadarId]);
+  const publishMqttEnvelope = useCallback(
+    async (inner: Record<string, unknown>, options?: { fastOnly?: boolean }) => {
+      const mqtt = mqttRef.current;
+      const pid = myPeerIdRef.current;
+      if (!mqtt || !pid) return;
+      const { code, pass } = channelRef.current;
+      const isHello = inner.type === 'presence:hello';
+      const isLightRealtime =
+        inner.type === 'media:chunk' ||
+        inner.type === 'audio:pcm' ||
+        inner.type === 'video:frame' ||
+        inner.type === 'rtt:self';
+      const compactAvatar =
+        isHello && avatarRef.current && avatarRef.current.length <= 16_000
+          ? avatarRef.current
+          : undefined;
+      const enc = await encryptPayload(
+        code,
+        pass,
+        JSON.stringify({
+          ...inner,
+          fromPeerId: pid,
+          ...(isLightRealtime
+            ? {}
+            : {
+                fromRadarId: myRadarId,
+                deviceName: deviceNameRef.current,
+                ...(compactAvatar ? { avatarDataUrl: compactAvatar } : {}),
+              }),
+        }),
+      );
+      mqtt.publish(JSON.stringify({ from: pid, iv: enc.iv, ciphertext: enc.ciphertext }), options);
+    },
+    [myRadarId],
+  );
 
   const publishLanRoomEnvelope = useCallback(
     async (inner: Record<string, unknown>) => {
@@ -621,7 +640,7 @@ export function useIntercom({
   }, []);
 
   const sendSignal = useCallback(
-    (msg: Record<string, unknown>) => {
+    (msg: Record<string, unknown>, options?: { fastOnly?: boolean }) => {
       const wsOpen = wsRef.current?.readyState === WebSocket.OPEN;
       if (wsOpen && wsRef.current) {
         wsRef.current.send(JSON.stringify(msg));
@@ -630,7 +649,7 @@ export function useIntercom({
         void publishLanRoomEnvelope(msg);
       }
       if (shouldMirrorToMqtt(msg)) {
-        void publishMqttEnvelope(msg);
+        void publishMqttEnvelope(msg, options);
       }
     },
     [publishLanRoomEnvelope, publishMqttEnvelope, shouldMirrorToMqtt],
@@ -1181,57 +1200,89 @@ export function useIntercom({
     if (localStreamRef.current && localStreamRef.current.getAudioTracks().some((t) => t.readyState === 'live')) {
       return localStreamRef.current;
     }
-    try {
-      const settings = audioSettingsRef.current;
-      const stream = await Promise.race([
-        navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: settings.echoCancellation,
-            noiseSuppression: settings.noiseSuppression,
-            autoGainControl: settings.autoGainControl,
-            channelCount: 1,
-            sampleRate: 48000,
-          },
-          video: false,
-        }),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2200)),
-      ]);
-      if (!stream) {
+    if (micPromiseRef.current) {
+      return micPromiseRef.current;
+    }
+    const pending = (async (): Promise<MediaStream | null> => {
+      try {
+        const settings = audioSettingsRef.current;
+        const stream = await Promise.race([
+          navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: settings.echoCancellation,
+              noiseSuppression: settings.noiseSuppression,
+              autoGainControl: settings.autoGainControl,
+              channelCount: 1,
+              sampleRate: 48000,
+            },
+            video: false,
+          }),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 6000)),
+        ]);
+        if (!stream) {
+          setMicError('MIC_DENIED');
+          return null;
+        }
+
+        for (const track of stream.getAudioTracks()) {
+          track.enabled = isTalkingRef.current || settings.openMic;
+        }
+
+        localStreamRef.current = stream;
+        setMicError(null);
+
+        try {
+          const ctx = getAudioContext();
+          const source = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 64;
+          source.connect(analyser);
+          analyserRef.current = analyser;
+        } catch {
+          // Spectrum optional
+        }
+
+        const bindTrackToPeerConnection = (pc: RTCPeerConnection) => {
+          const senders = pc.getSenders();
+          const transceivers = pc.getTransceivers();
+          for (const track of stream.getAudioTracks()) {
+            if (senders.some((s) => s.track?.id === track.id)) continue;
+            const audioTransceiver = transceivers.find(
+              (tr) =>
+                tr.receiver?.track?.kind === 'audio' ||
+                tr.sender?.track?.kind === 'audio' ||
+                (!tr.sender?.track && String(tr.currentDirection) !== 'stopped' && tr.direction !== 'inactive'),
+            );
+            if (audioTransceiver) {
+              void audioTransceiver.sender.replaceTrack(track).catch(() => {
+                try {
+                  pc.addTrack(track, stream);
+                } catch {
+                  // ignore
+                }
+              });
+            } else {
+              pc.addTrack(track, stream);
+            }
+          }
+        };
+
+        for (const pc of peerConnectionsRef.current.values()) {
+          bindTrackToPeerConnection(pc);
+        }
+        if (offlinePcRef.current) {
+          bindTrackToPeerConnection(offlinePcRef.current);
+        }
+        return stream;
+      } catch {
         setMicError('MIC_DENIED');
         return null;
+      } finally {
+        micPromiseRef.current = null;
       }
-
-      for (const track of stream.getAudioTracks()) {
-        track.enabled = isTalkingRef.current || settings.openMic;
-      }
-
-      localStreamRef.current = stream;
-      setMicError(null);
-
-      try {
-        const ctx = getAudioContext();
-        const source = ctx.createMediaStreamSource(stream);
-        const analyser = ctx.createAnalyser();
-        analyser.fftSize = 64;
-        source.connect(analyser);
-        analyserRef.current = analyser;
-      } catch {
-        // Spectrum optional
-      }
-
-      for (const pc of peerConnectionsRef.current.values()) {
-        const senders = pc.getSenders();
-        for (const track of stream.getAudioTracks()) {
-          if (!senders.some((s) => s.track?.id === track.id)) {
-            pc.addTrack(track, stream);
-          }
-        }
-      }
-      return stream;
-    } catch {
-      setMicError('MIC_DENIED');
-      return null;
-    }
+    })();
+    micPromiseRef.current = pending;
+    return pending;
   }, []);
 
   const ensureAudioHost = useCallback(() => {
@@ -1577,6 +1628,53 @@ export function useIntercom({
     [removeIncomingPreview, upsertIncomingPreview],
   );
 
+  const playPcmAudioChunk = useCallback((base64Data: string, sampleRate: number, codec = 'pcm16') => {
+    try {
+      const { ctx, destination } = getPcmAudioDestination(audioSettingsRef.current.speakerGain);
+      if (ctx.state === 'suspended') {
+        void ctx.resume();
+      }
+      const binary = atob(base64Data);
+      if (binary.length === 0) return;
+
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+
+      let samples: Float32Array<ArrayBuffer>;
+      if (codec === 'ulaw') {
+        samples = decodeMuLawToFloat32(bytes);
+      } else {
+        const len = Math.floor(bytes.length / 2);
+        if (len === 0) return;
+        const int16 = new Int16Array(bytes.buffer, 0, len);
+        samples = new Float32Array(new ArrayBuffer(len * 4));
+        for (let i = 0; i < len; i++) {
+          samples[i] = int16[i] / 32768;
+        }
+      }
+
+      if (samples.length === 0) return;
+      const buffer = ctx.createBuffer(1, samples.length, sampleRate || 12000);
+      buffer.getChannelData(0).set(samples);
+
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(destination);
+
+      // Tight jitter window (220ms max queue) prevents lag buildup on weak cellular links
+      if (nextPcmPlayTimeRef.current > ctx.currentTime + 0.22) {
+        nextPcmPlayTimeRef.current = ctx.currentTime + 0.015;
+      }
+      const startAt = Math.max(ctx.currentTime + 0.012, nextPcmPlayTimeRef.current);
+      source.start(startAt);
+      nextPcmPlayTimeRef.current = startAt + buffer.duration;
+    } catch {
+      // Ignore playback error before gesture
+    }
+  }, []);
+
   const wireDataChannel = useCallback(
     (dc: RTCDataChannel, remotePeerId: string, remoteName: string, transport: ChannelMessage['transport']) => {
       dc.onmessage = (event) => {
@@ -1645,6 +1743,7 @@ export function useIntercom({
               {
                 id: String(frame.id),
                 fromPeerId: remotePeerId,
+                targetPeerId: typeof frame.targetPeerId === 'string' ? frame.targetPeerId : undefined,
                 deviceName: String(frame.deviceName ?? remoteName),
                 avatarDataUrl: typeof frame.avatarDataUrl === 'string' ? frame.avatarDataUrl : undefined,
                 kind: frame.kind as ChannelMessage['kind'],
@@ -1654,16 +1753,36 @@ export function useIntercom({
               },
               transport,
             );
+          } else if (frame.type === 'audio:pcm') {
+            const pc = peerConnectionsRef.current.get(remotePeerId);
+            if (!pc || pc.connectionState !== 'connected') {
+              playPcmAudioChunk(
+                String(frame.data ?? ''),
+                Number(frame.rate ?? 12000),
+                String(frame.codec ?? 'pcm16'),
+              );
+            }
           } else if (frame.type === 'ptt:state') {
             const talking = Boolean(frame.talking);
-            setReceivingFrom(talking ? String(frame.deviceName ?? remoteName) : null);
+            const speakerName = String(frame.deviceName ?? remoteName);
+            if (talking) {
+              talkingPeersRef.current.set(remotePeerId, speakerName);
+              setReceivingFrom(speakerName);
+            } else {
+              talkingPeersRef.current.delete(remotePeerId);
+              const nextSpeaker = talkingPeersRef.current.values().next().value ?? null;
+              setReceivingFrom(nextSpeaker);
+            }
+            setPeers((prev) =>
+              prev.map((p) => (p.peerId === remotePeerId ? { ...p, talking } : p)),
+            );
           }
         } catch {
           // Ignore malformed frame
         }
       };
     },
-    [handleIncomingEncryptedPayload, handleLargeMediaFrame],
+    [handleIncomingEncryptedPayload, handleLargeMediaFrame, playPcmAudioChunk],
   );
 
   const applyHighBitrateVideoParams = (pc: RTCPeerConnection) => {
@@ -1821,42 +1940,6 @@ export function useIntercom({
     [attachRemoteStream, ensureLocalMic, sendSignal, wireDataChannel],
   );
 
-  const playPcmAudioChunk = useCallback((base64Data: string, sampleRate: number) => {
-    try {
-      const { ctx, destination } = getPcmAudioDestination(audioSettingsRef.current.speakerGain);
-      if (ctx.state === 'suspended') {
-        void ctx.resume();
-      }
-      const binary = atob(base64Data);
-      const len = Math.floor(binary.length / 2);
-      if (len === 0) return;
-
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) {
-        bytes[i] = binary.charCodeAt(i);
-      }
-      const int16 = new Int16Array(bytes.buffer);
-      const buffer = ctx.createBuffer(1, len, sampleRate || 24000);
-      const channel = buffer.getChannelData(0);
-      for (let i = 0; i < len; i++) {
-        channel[i] = int16[i] / 32768;
-      }
-
-      const source = ctx.createBufferSource();
-      source.buffer = buffer;
-      source.connect(destination);
-
-      if (nextPcmPlayTimeRef.current > ctx.currentTime + 0.65) {
-        nextPcmPlayTimeRef.current = ctx.currentTime + 0.03;
-      }
-      const startAt = Math.max(ctx.currentTime + 0.02, nextPcmPlayTimeRef.current);
-      source.start(startAt);
-      nextPcmPlayTimeRef.current = startAt + buffer.duration;
-    } catch {
-      // Ignore playback error before gesture
-    }
-  }, []);
-
   const playWsAudioChunk = useCallback(async (base64Data: string, mimeType: string) => {
     try {
       const binary = atob(base64Data);
@@ -1882,6 +1965,8 @@ export function useIntercom({
     pendingIceRef.current.delete(leftId);
     peerLastSeenRef.current.delete(leftId);
     peerSourceRef.current.delete(leftId);
+    talkingPeersRef.current.delete(leftId);
+    setReceivingFrom(talkingPeersRef.current.values().next().value ?? null);
     remoteBoostersRef.current.get(leftId)?.destroy();
     remoteBoostersRef.current.delete(leftId);
     const audio = remoteAudiosRef.current.get(leftId);
@@ -2008,12 +2093,33 @@ export function useIntercom({
     setCallCameraInfo(null);
     setIsVideoCallActive(false);
 
+    if (voxLoopTimerRef.current !== null) {
+      clearInterval(voxLoopTimerRef.current);
+      voxLoopTimerRef.current = null;
+    }
+    if (voxSourceRef.current) {
+      try {
+        voxSourceRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      voxSourceRef.current = null;
+    }
+    voxAnalyserRef.current = null;
+    if (voxMonitorTrackRef.current) {
+      voxMonitorTrackRef.current.stop();
+      voxMonitorTrackRef.current = null;
+    }
+
     if (localStreamRef.current) {
       for (const t of localStreamRef.current.getTracks()) t.stop();
       localStreamRef.current = null;
     }
 
+    talkWantRef.current = false;
+    manualPttHeldRef.current = false;
     isTalkingRef.current = false;
+    talkingPeersRef.current.clear();
     setIsTalking(false);
     setReceivingFrom(null);
     setMyPeerId(null);
@@ -2108,11 +2214,15 @@ export function useIntercom({
       if (type === 'ptt:state') {
         const senderId = String(msg.peerId ?? msg.fromPeerId);
         const talking = Boolean(msg.talking);
-        setPeers((prev) => {
-          const found = prev.find((p) => p.peerId === senderId);
-          setReceivingFrom(talking ? found?.deviceName ?? String(msg.deviceName ?? 'Unit') : null);
-          return prev.map((p) => (p.peerId === senderId ? { ...p, talking } : p));
-        });
+        const senderName = String(msg.deviceName ?? 'Unit');
+        if (talking) {
+          talkingPeersRef.current.set(senderId, senderName);
+          setReceivingFrom(senderName);
+        } else {
+          talkingPeersRef.current.delete(senderId);
+          setReceivingFrom(talkingPeersRef.current.values().next().value ?? null);
+        }
+        setPeers((prev) => prev.map((p) => (p.peerId === senderId ? { ...p, talking } : p)));
         return;
       }
 
@@ -2150,7 +2260,11 @@ export function useIntercom({
         const fromPeerId = String(msg.fromPeerId);
         const pc = peerConnectionsRef.current.get(fromPeerId);
         if (!pc || pc.connectionState !== 'connected') {
-          playPcmAudioChunk(String(msg.data), Number(msg.rate ?? 24000));
+          playPcmAudioChunk(
+            String(msg.data ?? ''),
+            Number(msg.rate ?? 12000),
+            String(msg.codec ?? 'pcm16'),
+          );
         }
         return;
       }
@@ -2160,6 +2274,67 @@ export function useIntercom({
         const pc = peerConnectionsRef.current.get(fromPeerId);
         if (!pc || pc.connectionState !== 'connected') {
           void playWsAudioChunk(String(msg.data), String(msg.mimeType ?? 'audio/webm'));
+        }
+        return;
+      }
+
+      if (type === 'chunk') {
+        const targetPeerId = typeof msg.targetPeerId === 'string' && msg.targetPeerId ? msg.targetPeerId : undefined;
+        if (targetPeerId && targetPeerId !== myPeerIdRef.current) return;
+        const chunkId = String(msg.chunkId ?? '');
+        const index = Number(msg.index ?? -1);
+        const total = Number(msg.total ?? 0);
+        const data = String(msg.data ?? '');
+        if (!chunkId || index < 0 || total <= 0 || index >= total) return;
+        let buf = chunkBuffersRef.current.get(chunkId);
+        if (!buf) {
+          buf = { total, parts: new Array(total).fill(''), received: 0 };
+          chunkBuffersRef.current.set(chunkId, buf);
+        }
+        if (!buf.parts[index]) {
+          buf.parts[index] = data;
+          buf.received += 1;
+        }
+        if (buf.received === buf.total) {
+          chunkBuffersRef.current.delete(chunkId);
+          try {
+            const fullJson = buf.parts.join('');
+            const fullPayload = JSON.parse(fullJson) as Record<string, unknown>;
+            if (
+              fullPayload.type === 'media:chunk-start' ||
+              fullPayload.type === 'media:chunk' ||
+              fullPayload.type === 'media:chunk-end'
+            ) {
+              await handleLargeMediaFrame(
+                fullPayload,
+                String(msg.fromPeerId ?? 'peer'),
+                String(msg.deviceName ?? 'Unit'),
+                transport,
+              );
+              return;
+            }
+            void handleIncomingEncryptedPayload(
+              {
+                id: String(fullPayload.id ?? chunkId),
+                fromPeerId: String(msg.fromPeerId ?? 'peer'),
+                targetPeerId: typeof fullPayload.targetPeerId === 'string' ? fullPayload.targetPeerId : targetPeerId,
+                deviceName: String(fullPayload.deviceName ?? msg.deviceName ?? 'Unit'),
+                avatarDataUrl:
+                  typeof fullPayload.avatarDataUrl === 'string'
+                    ? fullPayload.avatarDataUrl
+                    : typeof msg.avatarDataUrl === 'string'
+                      ? msg.avatarDataUrl
+                      : undefined,
+                kind: fullPayload.kind as ChannelMessage['kind'],
+                iv: String(fullPayload.iv ?? ''),
+                ciphertext: String(fullPayload.ciphertext ?? ''),
+                timestamp: Number(fullPayload.timestamp ?? Date.now()),
+              },
+              transport,
+            );
+          } catch {
+            // ignore corrupt reassembled chunk
+          }
         }
         return;
       }
@@ -3352,136 +3527,304 @@ export function useIntercom({
     isVideoCallActive,
   ]);
 
-  const startTalking = useCallback(async () => {
-    const stream = await ensureLocalMic();
-    if (!stream) return;
+  const startTalking = useCallback(
+    async (sourceMode: 'ptt' | 'openMic' | 'vox' = 'ptt') => {
+      talkWantRef.current = true;
+      if (sourceMode === 'ptt') {
+        manualPttHeldRef.current = true;
+      }
+      const wasTalking = isTalkingRef.current;
+      isTalkingRef.current = true;
+      setIsTalking(true);
+      if (sourceMode === 'ptt' && !wasTalking) {
+        playPttStartCue();
+      }
 
-    isTalkingRef.current = true;
-    setIsTalking(true);
-    playPttStartCue();
-
-    for (const track of stream.getAudioTracks()) {
-      track.enabled = true;
-    }
-    startSpectrumLoop();
-
-    sendSignal({ type: 'ptt:state', talking: true, peerId: myPeerIdRef.current });
-    if (offlineDcRef.current?.readyState === 'open') {
-      offlineDcRef.current.send(
-        JSON.stringify({ type: 'ptt:state', talking: true, deviceName: deviceNameRef.current }),
-      );
-    }
-
-    const hasSignaling =
-      wsRef.current?.readyState === WebSocket.OPEN ||
-      Boolean(mqttRef.current) ||
-      lanHotspotActiveRef.current;
-
-    if (hasSignaling && !pcmProcessorRef.current) {
-      try {
-        const ctx = getAudioContext();
-        if (ctx.state === 'suspended') {
-          await ctx.resume();
+      const stream = await ensureLocalMic();
+      if (!stream) {
+        if (!audioSettingsRef.current.openMic) {
+          talkWantRef.current = false;
+          manualPttHeldRef.current = false;
+          isTalkingRef.current = false;
+          setIsTalking(false);
         }
-        const source = ctx.createMediaStreamSource(stream);
-        const processor = ctx.createScriptProcessor(4096, 1, 1);
-        const q = audioSettingsRef.current.audioQuality;
-        const targetRate = q === 'ultra' ? 20000 : q === 'standard' ? 12000 : 16000;
-        const batchSamples = Math.round(targetRate * 0.24);
-        const ratio = Math.max(1, ctx.sampleRate / targetRate);
-        pcmAccumRef.current = [];
+        return;
+      }
 
-        processor.onaudioprocess = (ev) => {
-          if (!isTalkingRef.current && !audioSettingsRef.current.openMic) return;
-          const stillMissingP2P =
-            peerConnectionsRef.current.size > 0 &&
-            Array.from(peerConnectionsRef.current.values()).some(
-              (pc) =>
-                pc.connectionState !== 'connected' ||
-                (pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed'),
-            );
-          if (!stillMissingP2P) return;
+      // Guard against quick PTT release while waiting for mic permission / getUserMedia
+      if (!talkWantRef.current && !audioSettingsRef.current.openMic) {
+        for (const track of stream.getAudioTracks()) {
+          track.enabled = false;
+        }
+        isTalkingRef.current = false;
+        setIsTalking(false);
+        return;
+      }
 
-          const input = ev.inputBuffer.getChannelData(0);
-          const outLen = Math.floor(input.length / ratio);
-          for (let i = 0; i < outLen; i++) {
-            const sample = Math.max(-1, Math.min(1, input[Math.floor(i * ratio)] ?? 0));
-            pcmAccumRef.current.push(sample < 0 ? sample * 0x8000 : sample * 0x7fff);
+      for (const track of stream.getAudioTracks()) {
+        track.enabled = true;
+      }
+      startSpectrumLoop();
+
+      sendSignal({ type: 'ptt:state', talking: true, peerId: myPeerIdRef.current });
+      if (offlineDcRef.current?.readyState === 'open') {
+        offlineDcRef.current.send(
+          JSON.stringify({ type: 'ptt:state', talking: true, deviceName: deviceNameRef.current }),
+        );
+      }
+
+      const hasSignaling =
+        wsRef.current?.readyState === WebSocket.OPEN ||
+        Boolean(mqttRef.current) ||
+        lanHotspotActiveRef.current;
+
+      if (hasSignaling && !pcmProcessorRef.current) {
+        try {
+          const ctx = getAudioContext();
+          if (ctx.state === 'suspended') {
+            await ctx.resume();
           }
+          if (!talkWantRef.current && !audioSettingsRef.current.openMic) return;
 
-          if (pcmAccumRef.current.length >= batchSamples) {
-            const int16 = new Int16Array(pcmAccumRef.current);
-            pcmAccumRef.current = [];
-            const bytes = new Uint8Array(int16.buffer);
+          const source = ctx.createMediaStreamSource(stream);
+          // 1024 frames (~21ms @ 48kHz) + 80ms batch + 8-bit mu-law cuts latency & relay bandwidth >50%
+          const processor = ctx.createScriptProcessor(1024, 1, 1);
+          const q = audioSettingsRef.current.audioQuality;
+          const targetRate = q === 'ultra' ? 16000 : q === 'standard' ? 8000 : 12000;
+          const batchSamples = Math.round(targetRate * 0.08);
+          const ratio = Math.max(1, ctx.sampleRate / targetRate);
+          pcmAccumRef.current = [];
+
+          const flushMuLawPacket = (samples: number[]) => {
+            if (samples.length === 0) return;
+            const ulaw = encodeMuLawBuffer(samples);
             let bin = '';
-            for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-            sendSignal({
+            for (let i = 0; i < ulaw.length; i++) bin += String.fromCharCode(ulaw[i]);
+            const payload = {
               type: 'audio:pcm',
+              codec: 'ulaw',
               rate: targetRate,
               data: btoa(bin),
-            });
-          }
-        };
+            };
+            let needRelay = false;
+            for (const [peerId, pc] of peerConnectionsRef.current.entries()) {
+              const mediaReady =
+                pc.connectionState === 'connected' &&
+                (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed');
+              if (!mediaReady) {
+                const dc = dataChannelsRef.current.get(peerId);
+                if (dc?.readyState === 'open' && dc.bufferedAmount < 64_000) {
+                  try {
+                    dc.send(JSON.stringify(payload));
+                    continue;
+                  } catch {
+                    // fall back to relay
+                  }
+                }
+                needRelay = true;
+              }
+            }
+            if (needRelay) {
+              sendSignal(payload, { fastOnly: true });
+            }
+          };
 
-        const silentGain = ctx.createGain();
-        silentGain.gain.value = 0;
-        source.connect(processor);
-        processor.connect(silentGain);
-        silentGain.connect(ctx.destination);
-        pcmSourceRef.current = source;
-        pcmProcessorRef.current = processor;
-      } catch {
-        // Fallback PCM stream optional
+          processor.onaudioprocess = (ev) => {
+            if (!isTalkingRef.current && !audioSettingsRef.current.openMic) return;
+            if (peerConnectionsRef.current.size === 0) return;
+
+            const input = ev.inputBuffer.getChannelData(0);
+            const outLen = Math.floor(input.length / ratio);
+            for (let i = 0; i < outLen; i++) {
+              const s = Math.max(-1, Math.min(1, input[Math.floor(i * ratio)] ?? 0));
+              pcmAccumRef.current.push(s);
+            }
+
+            if (pcmAccumRef.current.length >= batchSamples) {
+              const chunk = pcmAccumRef.current.splice(0, batchSamples);
+              flushMuLawPacket(chunk);
+            }
+          };
+
+          const silentGain = ctx.createGain();
+          silentGain.gain.value = 0;
+          source.connect(processor);
+          processor.connect(silentGain);
+          silentGain.connect(ctx.destination);
+          pcmSourceRef.current = source;
+          pcmProcessorRef.current = processor;
+        } catch {
+          // Fallback PCM stream optional
+        }
       }
-    }
-  }, [ensureLocalMic, sendSignal, startSpectrumLoop]);
+    },
+    [ensureLocalMic, sendSignal, startSpectrumLoop],
+  );
 
-  const stopTalking = useCallback(() => {
-    if (!isTalkingRef.current) return;
-    isTalkingRef.current = false;
-    setIsTalking(false);
-
-    if (audioSettingsRef.current.rogerBeep) {
-      playRogerBeep();
-    }
-
-    if (localStreamRef.current && !audioSettingsRef.current.openMic) {
-      for (const track of localStreamRef.current.getAudioTracks()) {
-        track.enabled = false;
+  const stopTalking = useCallback(
+    (options?: { silent?: boolean }) => {
+      talkWantRef.current = false;
+      manualPttHeldRef.current = false;
+      if (!isTalkingRef.current) {
+        setIsTalking(false);
+        return;
       }
-    }
-    if (!audioSettingsRef.current.openMic) {
-      stopSpectrumLoop();
-      if (pcmProcessorRef.current) {
-        pcmProcessorRef.current.disconnect();
-        pcmProcessorRef.current.onaudioprocess = null;
-        pcmProcessorRef.current = null;
-      }
-      if (pcmSourceRef.current) {
-        pcmSourceRef.current.disconnect();
-        pcmSourceRef.current = null;
-      }
-      pcmAccumRef.current = [];
-    }
+      isTalkingRef.current = false;
+      setIsTalking(false);
 
-    sendSignal({ type: 'ptt:state', talking: false, peerId: myPeerIdRef.current });
-    if (offlineDcRef.current?.readyState === 'open') {
-      offlineDcRef.current.send(
-        JSON.stringify({ type: 'ptt:state', talking: false, deviceName: deviceNameRef.current }),
-      );
-    }
-  }, [sendSignal, stopSpectrumLoop]);
+      if (audioSettingsRef.current.rogerBeep && !options?.silent) {
+        playRogerBeep();
+      }
+
+      if (localStreamRef.current && !audioSettingsRef.current.openMic) {
+        for (const track of localStreamRef.current.getAudioTracks()) {
+          track.enabled = false;
+        }
+      }
+      if (!audioSettingsRef.current.openMic) {
+        stopSpectrumLoop();
+        if (pcmProcessorRef.current) {
+          pcmProcessorRef.current.disconnect();
+          pcmProcessorRef.current.onaudioprocess = null;
+          pcmProcessorRef.current = null;
+        }
+        if (pcmSourceRef.current) {
+          pcmSourceRef.current.disconnect();
+          pcmSourceRef.current = null;
+        }
+        pcmAccumRef.current = [];
+      }
+
+      sendSignal({ type: 'ptt:state', talking: false, peerId: myPeerIdRef.current });
+      if (offlineDcRef.current?.readyState === 'open') {
+        offlineDcRef.current.send(
+          JSON.stringify({ type: 'ptt:state', talking: false, deviceName: deviceNameRef.current }),
+        );
+      }
+    },
+    [sendSignal, stopSpectrumLoop],
+  );
 
   useEffect(() => {
     const isLinkReady = connectionState === 'connected' || offlineConnected;
     if (!isLinkReady) return;
     if (audioSettings.openMic) {
-      void startTalking();
-    } else if (isTalkingRef.current) {
+      void startTalking('openMic');
+    } else if (!audioSettings.voxEnabled && isTalkingRef.current) {
       stopTalking();
+    } else if (!audioSettings.voxEnabled && talkWantRef.current) {
+      talkWantRef.current = false;
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [audioSettings.openMic, connectionState, offlineConnected]);
+  }, [audioSettings.openMic, audioSettings.voxEnabled, connectionState, offlineConnected]);
+
+  // Voice-Activated Transmission (VOX): monitors a cloned local mic track cleanly without leaking audio when idle
+  useEffect(() => {
+    const isLinkReady = connectionState === 'connected' || offlineConnected;
+    const voxActive = isLinkReady && Boolean(audioSettings.voxEnabled) && !audioSettings.openMic;
+
+    if (!voxActive) {
+      if (voxLoopTimerRef.current !== null) {
+        clearInterval(voxLoopTimerRef.current);
+        voxLoopTimerRef.current = null;
+      }
+      if (voxSourceRef.current) {
+        try {
+          voxSourceRef.current.disconnect();
+        } catch {
+          // ignore
+        }
+        voxSourceRef.current = null;
+      }
+      voxAnalyserRef.current = null;
+      if (voxMonitorTrackRef.current) {
+        voxMonitorTrackRef.current.stop();
+        voxMonitorTrackRef.current = null;
+      }
+      voxStateRef.current = createVoxDetectorState();
+      return;
+    }
+
+    let cancelled = false;
+    voxStateRef.current = createVoxDetectorState();
+
+    const initVox = async () => {
+      const baseStream = await ensureLocalMic();
+      if (cancelled || !baseStream) return;
+      const baseTrack = baseStream.getAudioTracks()[0];
+      if (!baseTrack) return;
+
+      const monitorTrack = baseTrack.clone();
+      monitorTrack.enabled = true;
+      voxMonitorTrackRef.current = monitorTrack;
+      const monitorStream = new MediaStream([monitorTrack]);
+
+      try {
+        const ctx = getAudioContext();
+        if (ctx.state === 'suspended') {
+          void ctx.resume().catch(() => {});
+        }
+        const source = ctx.createMediaStreamSource(monitorStream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        source.connect(analyser);
+        voxSourceRef.current = source;
+        voxAnalyserRef.current = analyser;
+
+        const timeData = new Float32Array(analyser.fftSize);
+        let wasSpeaking = false;
+
+        voxLoopTimerRef.current = window.setInterval(() => {
+          if (cancelled || !voxAnalyserRef.current) return;
+          voxAnalyserRef.current.getFloatTimeDomainData(timeData);
+          let sumSq = 0;
+          for (let i = 0; i < timeData.length; i++) {
+            const v = timeData[i];
+            sumSq += v * v;
+          }
+          const rms = Math.sqrt(sumSq / timeData.length);
+          const speaking = stepVoxDetector(voxStateRef.current, rms, Date.now(), 950);
+          if (speaking && !wasSpeaking) {
+            wasSpeaking = true;
+            void startTalking('vox');
+          } else if (!speaking && wasSpeaking) {
+            wasSpeaking = false;
+            if (!manualPttHeldRef.current) {
+              stopTalking({ silent: true });
+            }
+          }
+        }, 35);
+      } catch {
+        // Ignore VOX analyser init error
+      }
+    };
+
+    void initVox();
+
+    return () => {
+      cancelled = true;
+      if (voxLoopTimerRef.current !== null) {
+        clearInterval(voxLoopTimerRef.current);
+        voxLoopTimerRef.current = null;
+      }
+      if (voxSourceRef.current) {
+        try {
+          voxSourceRef.current.disconnect();
+        } catch {
+          // ignore
+        }
+        voxSourceRef.current = null;
+      }
+      voxAnalyserRef.current = null;
+      if (voxMonitorTrackRef.current) {
+        voxMonitorTrackRef.current.stop();
+        voxMonitorTrackRef.current = null;
+      }
+      if (isTalkingRef.current && !manualPttHeldRef.current && !audioSettingsRef.current.openMic) {
+        stopTalking({ silent: true });
+      }
+    };
+  }, [audioSettings.openMic, audioSettings.voxEnabled, connectionState, ensureLocalMic, offlineConnected, startTalking, stopTalking]);
 
   const sendTransferPreview = useCallback(
     (preview: {
@@ -3618,13 +3961,40 @@ export function useIntercom({
         }
       };
 
+      const relayEnvelope = async (signalObj: Record<string, unknown>) => {
+        const serialized = JSON.stringify(signalObj);
+        if (serialized.length <= RELAY_SINGLE_FRAME_MAX) {
+          sendSignal(signalObj);
+          return;
+        }
+        // Auto-chunk photos & large payloads over signaling relays so weak 2G/3G or MQTT brokers never drop them
+        const total = Math.ceil(serialized.length / DATA_CHUNK_SIZE);
+        for (let i = 0; i < total; i++) {
+          await sendSignalAsync({
+            type: 'chunk',
+            chunkId: id,
+            index: i,
+            total,
+            targetPeerId,
+            data: serialized.slice(i * DATA_CHUNK_SIZE, (i + 1) * DATA_CHUNK_SIZE),
+          });
+          if (total > 2) {
+            setUploadProgress(Math.round(((i + 1) / total) * 100));
+            await new Promise((r) => setTimeout(r, 40));
+          }
+        }
+        if (total > 2) {
+          setTimeout(() => setUploadProgress(null), 350);
+        }
+      };
+
       if (targetPeerId) {
         const dc = dataChannelsRef.current.get(targetPeerId);
         if (dc && dc.readyState === 'open') {
           sendOverDc(dc);
           sentOverWebRtc = true;
         } else {
-          sendSignal({
+          await relayEnvelope({
             type: 'msg:encrypted',
             id,
             kind: payload.kind,
@@ -3652,7 +4022,7 @@ export function useIntercom({
         }
 
         if (missingDcPeers || peers.length === 0) {
-          sendSignal({
+          await relayEnvelope({
             type: 'msg:encrypted',
             id,
             kind: payload.kind,
@@ -3689,7 +4059,7 @@ export function useIntercom({
       setMessages((prev) => [...prev, localMsg]);
       return localMsg;
     },
-    [offlineConnected, peers, sendSignal],
+    [offlineConnected, peers, sendSignal, sendSignalAsync],
   );
 
   const cancelLargeMediaTransfer = useCallback(() => {
@@ -3747,8 +4117,8 @@ export function useIntercom({
       const hasRelayFallback =
         activeDcs.length < expectedDcCount ||
         (!offlineConnected && activeDcs.length === 0);
-      const chunkSize = hasMqttRelay ? 10 * 1024 : hasRelayFallback ? 20 * 1024 : LARGE_MEDIA_CHUNK_BYTES;
-      const chunkDelayMs = hasMqttRelay ? 70 : hasRelayFallback ? 26 : 6;
+      const chunkSize = hasMqttRelay ? 8 * 1024 : hasRelayFallback ? 14 * 1024 : LARGE_MEDIA_CHUNK_BYTES;
+      const chunkDelayMs = hasMqttRelay ? 55 : hasRelayFallback ? 22 : 5;
       const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
 
       const startPacket = {

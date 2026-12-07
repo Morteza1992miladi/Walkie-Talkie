@@ -32,11 +32,11 @@ export function PWAInstallButton({
         className={
           variant === 'card'
             ? 'w-full min-h-[48px] px-4 py-3 rounded-xl bg-orange-600 hover:bg-orange-700 active:scale-[0.98] text-white font-bold text-sm flex items-center justify-center gap-2 transition-all'
-            : 'min-h-[38px] px-3 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-700 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors'
+            : 'min-h-[38px] px-2 sm:px-3 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-700 text-white text-[11px] sm:text-xs font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors max-w-[115px] sm:max-w-none'
         }
       >
-        <Download className="w-4 h-4 shrink-0" />
-        <span>{label}</span>
+        <Download className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+        <span className="truncate">{label}</span>
       </button>
     );
   }
@@ -50,11 +50,11 @@ export function PWAInstallButton({
           className={
             variant === 'card'
               ? 'w-full min-h-[48px] px-4 py-3 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 font-bold text-sm flex items-center justify-center gap-2 transition-all'
-              : 'min-h-[38px] px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors'
+              : 'min-h-[38px] px-2 sm:px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100 text-[11px] sm:text-xs font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors max-w-[115px] sm:max-w-none'
           }
         >
-          <Smartphone className="w-4 h-4 shrink-0" />
-          <span>{iosLabel}</span>
+          <Smartphone className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+          <span className="truncate">{iosLabel}</span>
         </button>
 
         {showIOSGuide ? (
