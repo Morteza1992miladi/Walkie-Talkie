@@ -899,14 +899,17 @@ export function useIntercom({
           const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
           if (msg.type === 'radar:peers' && Array.isArray(msg.peers)) {
             const now = Date.now();
-            // Clear stale ws-radar entries and refresh
+            const previousAvatars = new Map<string, string>();
             for (const [k, v] of radarMapRef.current.entries()) {
+              if (v.avatarDataUrl) previousAvatars.set(k, v.avatarDataUrl);
               if (v.source === 'ws-radar') radarMapRef.current.delete(k);
             }
             for (const rawPeer of msg.peers as RadarPeer[]) {
               if (rawPeer.radarId && rawPeer.radarId !== myRadarId) {
+                const existing = radarMapRef.current.get(rawPeer.radarId);
                 radarMapRef.current.set(rawPeer.radarId, {
                   ...rawPeer,
+                  avatarDataUrl: rawPeer.avatarDataUrl || existing?.avatarDataUrl || previousAvatars.get(rawPeer.radarId),
                   source: 'ws-radar',
                   online: true,
                   lastSeen: now,

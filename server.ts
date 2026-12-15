@@ -535,7 +535,10 @@ async function startServer() {
   httpServer.on('upgrade', (request, socket, head) => {
     const reqUrl = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
     if (reqUrl.pathname !== '/ws') {
-      // Allow Vite HMR upgrade in dev if present, otherwise ignore
+      if (IS_PROD) {
+        socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+        socket.destroy();
+      }
       return;
     }
 

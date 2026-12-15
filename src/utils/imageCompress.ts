@@ -124,7 +124,9 @@ export async function downloadMediaDataUrl(
             : mime.includes('video')
               ? 'mp4'
               : 'jpg';
-  const fileName = preferredFileName || `${baseName}.${ext}`;
+  const rawName = preferredFileName || `${baseName}.${ext}`;
+  const cleanedName = rawName.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim();
+  const fileName = !cleanedName || cleanedName === '.' || cleanedName === '..' ? `wavelink-${Date.now()}.${ext}` : cleanedName;
 
   // Use native Android MediaStore bridge when running inside WaveLink APK
   const nativeBridge = (

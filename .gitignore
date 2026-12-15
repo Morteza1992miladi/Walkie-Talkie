@@ -1,7 +1,12 @@
 node_modules/
 build/
 dist/
+dev-dist/
 coverage/
+android/
+ios/
+*.apk
+*.aab
 .DS_Store
 *.log
 .env*

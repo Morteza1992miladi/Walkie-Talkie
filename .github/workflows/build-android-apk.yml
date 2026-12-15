@@ -25,12 +25,13 @@ jobs:
 
       - name: Install dependencies and build web bundle
         run: |
-          npm install --legacy-peer-deps
+          npm install --no-audit --no-fund
           npm run build
 
       - name: Add Capacitor Android platform and native background/download support
         run: |
-          npm install --legacy-peer-deps @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+          npm install --no-save --no-audit --no-fund @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+          rm -rf android
           npx cap add android
           node << 'EOF'
           const fs = require('fs');
@@ -42,6 +43,7 @@ jobs:
             'android.permission.CAMERA',
             'android.permission.FLASHLIGHT',
             'android.permission.MODIFY_AUDIO_SETTINGS',
+            'android.permission.VIBRATE',
             'android.permission.READ_MEDIA_VIDEO',
             'android.permission.READ_MEDIA_IMAGES',
             'android.permission.ACCESS_NETWORK_STATE',
@@ -67,12 +69,30 @@ jobs:
           if (!xml.includes('READ_EXTERNAL_STORAGE')) {
             xml = xml.replace('<application', '<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />\n    <application');
           }
+          const optionalFeatures = [
+            'android.hardware.camera',
+            'android.hardware.camera.autofocus',
+            'android.hardware.camera.flash',
+            'android.hardware.microphone',
+            'android.hardware.location.gps',
+            'android.hardware.wifi',
+          ];
+          for (const feat of optionalFeatures) {
+            if (!xml.includes(feat)) {
+              xml = xml.replace('<application', `<uses-feature android:name="${feat}" android:required="false" />\n    <application`);
+            }
+          }
           if (!xml.includes('KeepAliveService')) {
             const svc = '<service android:name=".KeepAliveService" android:exported="false" android:stopWithTask="false" android:foregroundServiceType="mediaPlayback|microphone" />';
             xml = xml.replace('</application>', '    ' + svc + '\n    </application>');
           }
           if (!xml.includes('usesCleartextTraffic')) {
             xml = xml.replace('<application', '<application android:usesCleartextTraffic="true"');
+          }
+          if (xml.includes('android:allowBackup="true"')) {
+            xml = xml.replace('android:allowBackup="true"', 'android:allowBackup="false"');
+          } else if (!xml.includes('android:allowBackup=')) {
+            xml = xml.replace('<application', '<application android:allowBackup="false"');
           }
           fs.writeFileSync(manifestPath, xml, 'utf8');
 
@@ -385,7 +405,17 @@ jobs:
                   startForeground(101, notif);
                 }
               } catch (Exception e) {
-                startForeground(101, notif);
+                try {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    startForeground(101, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+                  } else {
+                    startForeground(101, notif);
+                  }
+                } catch (Exception ignoredFatal) {
+                  isRunning = false;
+                  stopSelf();
+                  return START_NOT_STICKY;
+                }
               }
 
               if (wakeLock == null) {
@@ -700,6 +730,8 @@ jobs:
               tcpConns.clear();
               activeRemoteIps.clear();
               if (tcpConnectThread != null) tcpConnectThread.interrupt();
+              lanSendExecutor.shutdownNow();
+              lanScanExecutor.shutdownNow();
               if (multicastLock != null && multicastLock.isHeld()) multicastLock.release();
               multicastLock = null;
               if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
@@ -842,20 +874,24 @@ jobs:
               @JavascriptInterface
               public void startBackgroundService(String channel) {
                 KeepAliveService.isCallConnected = true;
-                Intent i = new Intent(MainActivity.this, KeepAliveService.class);
-                i.putExtra("channel", channel);
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(i);
-                else startService(i);
+                try {
+                  Intent i = new Intent(MainActivity.this, KeepAliveService.class);
+                  i.putExtra("channel", channel);
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(i);
+                  else startService(i);
+                } catch (Exception ignored) {}
               }
 
               @JavascriptInterface
               public void stopBackgroundService() {
                 KeepAliveService.isCallConnected = false;
                 // Keep foreground radar standby alive so call requests still arrive when minimized
-                Intent i = new Intent(MainActivity.this, KeepAliveService.class);
-                i.putExtra("channel", "Radar Standby");
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(i);
-                else startService(i);
+                try {
+                  Intent i = new Intent(MainActivity.this, KeepAliveService.class);
+                  i.putExtra("channel", "Radar Standby");
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(i);
+                  else startService(i);
+                } catch (Exception ignored) {}
               }
 
               @JavascriptInterface
@@ -1127,6 +1163,7 @@ jobs:
               @JavascriptInterface
               public boolean saveToDownloads(String dataUrl, String fileName) {
                 try {
+                  if (dataUrl == null) return false;
                   int comma = dataUrl.indexOf(',');
                   if (comma < 0) return false;
                   String header = dataUrl.substring(0, comma);
@@ -1134,20 +1171,29 @@ jobs:
                   int colon = header.indexOf(':');
                   int semi = header.indexOf(';');
                   if (colon >= 0 && semi > colon) mime = header.substring(colon + 1, semi);
+                  String safeName = (fileName == null ? "wavelink-file" : fileName)
+                    .replaceAll("[\\\\/:*?\"<>|\\x00-\\x1F]", "_")
+                    .trim();
+                  if (safeName.isEmpty() || ".".equals(safeName) || "..".equals(safeName)) {
+                    safeName = "wavelink-file";
+                  }
                   byte[] bytes = Base64.decode(dataUrl.substring(comma + 1), Base64.DEFAULT);
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     ContentValues cv = new ContentValues();
-                    cv.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
+                    cv.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
                     cv.put(MediaStore.Downloads.MIME_TYPE, mime);
                     cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/WaveLink");
                     Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
                     if (uri == null) return false;
-                    try (OutputStream os = getContentResolver().openOutputStream(uri)) { os.write(bytes); }
+                    try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+                      if (os == null) return false;
+                      os.write(bytes);
+                    }
                     return true;
                   } else {
                     File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "WaveLink");
                     if (!dir.exists()) dir.mkdirs();
-                    File out = new File(dir, fileName);
+                    File out = new File(dir, safeName);
                     try (FileOutputStream fos = new FileOutputStream(out)) { fos.write(bytes); }
                     return true;
                   }
@@ -1216,6 +1262,14 @@ jobs:
           }
           fs.writeFileSync(gradlePath, gradle, 'utf8');
           console.log(`Configured ${gradlePath}: versionCode=${nextVersionCode}, versionName=${nextVersionName}`);
+          const gradlePropsPath = 'android/gradle.properties';
+          if (fs.existsSync(gradlePropsPath)) {
+            let props = fs.readFileSync(gradlePropsPath, 'utf8');
+            if (!props.includes('org.gradle.jvmargs')) {
+              props += '\norg.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8\n';
+            }
+            fs.writeFileSync(gradlePropsPath, props, 'utf8');
+          }
           EOF
           mkdir -p "$HOME/.android"
           if [ -z "$ANDROID_KEYSTORE_BASE64" ] && [ -f "android/app/wavelink-debug.p12" ]; then
@@ -1230,10 +1284,12 @@ jobs:
           ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleDebug --no-daemon
+          ls -lh app/build/outputs/apk/debug/app-debug.apk
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: WaveLink-Android-Debug-APK
           path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
