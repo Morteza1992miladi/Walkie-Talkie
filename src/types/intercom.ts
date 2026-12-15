@@ -50,6 +50,7 @@ export type TorchPattern =
   | 'steady'
   | 'slow-blink'
   | 'continuous-blink'
+  | 'ultra-strobe'
   | 'double-pause'
   | 'triple-pause'
   | 'sos';
@@ -172,6 +173,8 @@ export interface AuthUser {
   savedChannels: string[];
 }
 
+export type CallAlertTone = 'gentle' | 'chime' | 'classic' | 'silent';
+
 export interface AudioSettings {
   noiseSuppression: boolean;
   echoCancellation: boolean;
@@ -181,6 +184,9 @@ export interface AudioSettings {
   openMic: boolean;
   voxEnabled?: boolean;
   audioQuality: AudioQuality;
+  callAlertTone?: CallAlertTone;
+  callAlertVolume?: number; // 0.0 to 1.0 (default 0.35 gentle)
+  callAlertVibrate?: boolean;
 }
 
 export interface NetworkInfo {

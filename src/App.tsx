@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react';
 import {
   BellRing,
   Clock,
+  Eye,
+  EyeOff,
   History,
   Languages,
   Lock,
@@ -30,6 +32,7 @@ import { LanguageTabPanel } from './components/LanguageTabPanel';
 import { HistoryTabPanel, formatDuration } from './components/HistoryTabPanel';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { resolveApiUrl } from './utils/serverUrl';
+import { normalizeAsciiDigits } from './utils/normalizeInput';
 
 export function isLightWindowActive(now: Date, lightStart: string, darkStart: string): boolean {
   const parseMin = (hhmm: string, fallback: number): number => {
@@ -102,6 +105,9 @@ export default function App() {
           openMic: Boolean(parsed.openMic),
           voxEnabled: Boolean(parsed.voxEnabled),
           audioQuality: parsed.audioQuality ?? 'high',
+          callAlertTone: parsed.callAlertTone ?? 'gentle',
+          callAlertVolume: typeof parsed.callAlertVolume === 'number' ? parsed.callAlertVolume : 0.35,
+          callAlertVibrate: parsed.callAlertVibrate ?? true,
         };
       }
     } catch {
@@ -116,6 +122,9 @@ export default function App() {
       openMic: false,
       voxEnabled: false,
       audioQuality: 'high',
+      callAlertTone: 'gentle',
+      callAlertVolume: 0.35,
+      callAlertVibrate: true,
     };
   });
 
@@ -152,6 +161,9 @@ export default function App() {
 
   const [screenLocked, setScreenLocked] = useState(false);
   const [sosAlertFrom, setSosAlertFrom] = useState<string | null>(null);
+  const [inviteNeedsPass, setInviteNeedsPass] = useState(false);
+  const [invitePassInput, setInvitePassInput] = useState('');
+  const [showInvitePass, setShowInvitePass] = useState(false);
 
   const t = TRANSLATIONS[lang];
   const mobileCopy = MOBILE_COPY[lang];
@@ -253,6 +265,11 @@ export default function App() {
       setSosAlertFrom(senderName);
     },
   });
+
+  useEffect(() => {
+    setInviteNeedsPass(false);
+    setInvitePassInput('');
+  }, [intercom.incomingCallInvite?.id]);
 
   // Keyboard Spacebar Push-To-Talk shortcut when not typing in an input
   useEffect(() => {
@@ -376,44 +393,89 @@ export default function App() {
 
       {/* Incoming Call Request / Ring Notification Banner */}
       {intercom.incomingCallInvite ? (
-        <div className="bg-orange-600 text-white px-4 py-3 flex flex-wrap items-center justify-between gap-3 shadow-md">
-          <div className="flex items-center gap-2.5 min-w-0">
-            {intercom.incomingCallInvite.fromAvatar ? (
-              <img
-                src={intercom.incomingCallInvite.fromAvatar}
-                alt={intercom.incomingCallInvite.fromName}
-                className="w-9 h-9 rounded-full object-cover border-2 border-white shrink-0"
-              />
-            ) : (
-              <BellRing className="w-5 h-5 shrink-0 animate-bounce" />
-            )}
-            <div className="min-w-0">
-              <div className="text-xs font-bold opacity-90">{mobileCopy.radarIncomingTitle}</div>
-              <div className="text-sm font-bold truncate">
-                {intercom.incomingCallInvite.fromName} · {intercom.incomingCallInvite.channelCode}
+        <div className="bg-orange-600 text-white px-4 py-3 flex flex-col gap-2.5 shadow-md">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              {intercom.incomingCallInvite.fromAvatar ? (
+                <img
+                  src={intercom.incomingCallInvite.fromAvatar}
+                  alt={intercom.incomingCallInvite.fromName}
+                  className="w-10 h-10 rounded-full object-cover border-2 border-white shrink-0"
+                />
+              ) : (
+                <BellRing className="w-5 h-5 shrink-0 animate-bounce" />
+              )}
+              <div className="min-w-0">
+                <div className="text-xs font-bold opacity-90">{mobileCopy.radarIncomingTitle}</div>
+                <div className="text-sm font-bold truncate">
+                  {intercom.incomingCallInvite.fromName} · {intercom.incomingCallInvite.channelCode}
+                </div>
               </div>
             </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={async () => {
+                  setActiveTab('radio');
+                  const res = await intercom.acceptCallInvite();
+                  if (res.needsPasscode) {
+                    setInviteNeedsPass(true);
+                  }
+                }}
+                className="min-h-[38px] px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <PhoneCall className="w-3.5 h-3.5" />
+                <span>{mobileCopy.radarIncomingAccept}</span>
+              </button>
+              <button
+                type="button"
+                onClick={intercom.dismissCallInvite}
+                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-black/25 hover:bg-black/40 text-white font-bold text-xs whitespace-nowrap"
+              >
+                {mobileCopy.radarIncomingDecline}
+              </button>
+            </div>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => {
+
+          {inviteNeedsPass ? (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
                 setActiveTab('radio');
-                void intercom.acceptCallInvite();
+                await intercom.acceptCallInvite(invitePassInput);
               }}
-              className="min-h-[38px] px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center gap-1.5 whitespace-nowrap"
+              className="flex flex-wrap items-center gap-2 bg-black/20 rounded-xl p-2"
             >
-              <PhoneCall className="w-3.5 h-3.5" />
-              <span>{mobileCopy.radarIncomingAccept}</span>
-            </button>
-            <button
-              type="button"
-              onClick={intercom.dismissCallInvite}
-              className="min-h-[38px] px-3 py-1.5 rounded-xl bg-black/25 hover:bg-black/40 text-white font-bold text-xs whitespace-nowrap"
-            >
-              {mobileCopy.radarIncomingDecline}
-            </button>
-          </div>
+              <span className="text-xs font-semibold whitespace-nowrap">
+                {mobileCopy.radarInviteNeedPass}
+              </span>
+              <div className="relative flex-1 min-w-[140px] flex items-center">
+                <input
+                  type={showInvitePass ? 'text' : 'password'}
+                  value={invitePassInput}
+                  onChange={(e) => setInvitePassInput(normalizeAsciiDigits(e.target.value))}
+                  placeholder={t.connection.passcodePlaceholder}
+                  required
+                  minLength={4}
+                  autoFocus
+                  className="w-full min-h-[36px] px-3 pe-9 rounded-lg bg-white text-slate-900 font-mono text-xs"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowInvitePass((v) => !v)}
+                  className="absolute end-1 min-h-[32px] min-w-[32px] flex items-center justify-center text-slate-500"
+                >
+                  {showInvitePass ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                </button>
+              </div>
+              <button
+                type="submit"
+                className="min-h-[36px] px-3.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold whitespace-nowrap"
+              >
+                {mobileCopy.radarIncomingAccept}
+              </button>
+            </form>
+          ) : null}
         </div>
       ) : null}
 

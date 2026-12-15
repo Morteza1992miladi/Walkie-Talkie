@@ -205,6 +205,7 @@ function getNativeBridge() {
         scanLanRadar?: (json: string) => void;
         getLanStatusJson?: () => string;
         showCallNotification?: (callerName: string, channelCode: string) => void;
+        showCallNotificationWithStyle?: (callerName: string, channelCode: string, alertStyle: string) => void;
       };
     }
   ).WaveLinkNative;
@@ -509,7 +510,13 @@ export function useIntercom({
 
   const mergeRadarPeer = useCallback((peer: RadarPeer) => {
     if (!peer.radarId || peer.radarId === myRadarId) return;
-    radarMapRef.current.set(peer.radarId, { ...peer, online: true, lastSeen: Date.now() });
+    const existing = radarMapRef.current.get(peer.radarId);
+    radarMapRef.current.set(peer.radarId, {
+      ...peer,
+      avatarDataUrl: peer.avatarDataUrl || existing?.avatarDataUrl,
+      online: true,
+      lastSeen: Date.now(),
+    });
     setRadarPeers(Array.from(radarMapRef.current.values()));
   }, [myRadarId]);
 
@@ -525,26 +532,54 @@ export function useIntercom({
     if (!ring.fromRadarId || ring.fromRadarId === myRadarId || !ring.channelCode) return;
     const ringKey = ring.id || `${ring.fromRadarId}:${ring.channelCode}`;
     if (!rememberSignalId(`ring:${ringKey}`)) return;
+    const cachedRadarPeer = radarMapRef.current.get(ring.fromRadarId);
     const invite: IncomingCallInvite = {
       id: ringKey,
       fromRadarId: ring.fromRadarId,
-      fromName: ring.fromName || 'Partner',
-      fromAvatar: ring.fromAvatar,
+      fromName: ring.fromName || cachedRadarPeer?.deviceName || 'Partner',
+      fromAvatar: ring.fromAvatar || cachedRadarPeer?.avatarDataUrl,
       channelCode: ring.channelCode,
       passcode: ring.passcode,
       mode: ring.mode === 'hotspot' ? 'hotspot' : 'internet',
       receivedAt: Date.now(),
     };
     setIncomingCallInvite(invite);
-    playCallInviteRingtone();
+
+    const {
+      callAlertTone = 'gentle',
+      callAlertVolume = 0.35,
+      callAlertVibrate = true,
+    } = audioSettingsRef.current;
+
+    playCallInviteRingtone(callAlertTone, callAlertVolume);
     try {
-      navigator.vibrate?.([180, 90, 180]);
-      getNativeBridge()?.showCallNotification?.(invite.fromName, invite.channelCode);
+      if (callAlertVibrate && callAlertTone !== 'silent') {
+        navigator.vibrate?.(callAlertTone === 'classic' ? [180, 90, 180] : [75]);
+      }
+      const nativeBridge = getNativeBridge();
+      if (nativeBridge?.showCallNotificationWithStyle) {
+        nativeBridge.showCallNotificationWithStyle(invite.fromName, invite.channelCode, callAlertTone);
+      } else {
+        nativeBridge?.showCallNotification?.(invite.fromName, invite.channelCode);
+      }
+
       if ('Notification' in window && Notification.permission === 'granted') {
-        new Notification(`WaveLink: ${invite.fromName}`, {
+        const title = `WaveLink · ${invite.fromName}`;
+        const options: NotificationOptions = {
           body: invite.channelCode,
-          icon: '/pwa-192x192.png',
-        });
+          icon: invite.fromAvatar || '/pwa-192x192.png',
+          tag: `ring-${invite.fromRadarId}`,
+          silent: callAlertTone === 'silent',
+        };
+        if (document.visibilityState !== 'visible' && 'serviceWorker' in navigator) {
+          void navigator.serviceWorker.ready
+            .then((reg) => reg.showNotification(title, options))
+            .catch(() => {
+              new Notification(title, options);
+            });
+        } else {
+          new Notification(title, options);
+        }
       }
     } catch {
       // ignore notification errors
@@ -697,7 +732,23 @@ export function useIntercom({
         }),
       );
     }
-  }, [avatarDataUrl, channelCode, deviceName, mode, publishMqttEnvelope]);
+    const compactAvatar =
+      avatarDataUrl && avatarDataUrl.length <= 18_000 ? avatarDataUrl : undefined;
+    if (radarMqttRef.current) {
+      radarMqttRef.current.publish(
+        JSON.stringify({
+          type: 'PRESENCE',
+          radarId: myRadarId,
+          deviceName,
+          ...(compactAvatar ? { avatarDataUrl: compactAvatar } : {}),
+          mode,
+          channelHint: channelCode,
+          wantReply: false,
+          t: Date.now(),
+        }),
+      );
+    }
+  }, [avatarDataUrl, channelCode, deviceName, mode, myRadarId, publishMqttEnvelope]);
 
   useEffect(() => {
     audioSettingsRef.current = audioSettings;
@@ -876,6 +927,11 @@ export function useIntercom({
       };
     }
 
+    const getCompactRadarAvatar = (): string | undefined => {
+      const av = avatarRef.current;
+      return av && av.length <= 18_000 ? av : undefined;
+    };
+
     if (!hasCustomServer) {
       const lastPingBackRef = new Map<string, number>();
       // Global Radar topic + Personal Call Inbox topic over Multi-Broker WSS MQTT (cross-connects APK + Web/PWA browsers globally)
@@ -883,11 +939,13 @@ export function useIntercom({
         topic: 'wavelink/v2/global-radar',
         clientId: `wlr-${myRadarId.slice(0, 12)}`,
         onConnected: () => {
+          const av = getCompactRadarAvatar();
           radarMqtt.publish(
             JSON.stringify({
               type: 'PRESENCE',
               radarId: myRadarId,
               deviceName: deviceNameRef.current,
+              ...(av ? { avatarDataUrl: av } : {}),
               mode,
               channelHint: channelRef.current.code,
               wantReply: true,
@@ -904,6 +962,7 @@ export function useIntercom({
               mergeRadarPeer({
                 radarId: p.radarId,
                 deviceName: String(p.deviceName || 'WaveLink Unit'),
+                avatarDataUrl: typeof p.avatarDataUrl === 'string' ? p.avatarDataUrl : undefined,
                 mode: p.mode === 'hotspot' ? 'hotspot' : 'internet',
                 source: 'mqtt-radar',
                 channelHint: typeof p.channelHint === 'string' ? p.channelHint : undefined,
@@ -914,11 +973,13 @@ export function useIntercom({
               const lastReply = lastPingBackRef.get(p.radarId) ?? 0;
               if ((p.wantReply === true || wasUnknownOrStale) && now - lastReply > 1500) {
                 lastPingBackRef.set(p.radarId, now);
+                const av = getCompactRadarAvatar();
                 radarMqtt.publish(
                   JSON.stringify({
                     type: 'PRESENCE',
                     radarId: myRadarId,
                     deviceName: deviceNameRef.current,
+                    ...(av ? { avatarDataUrl: av } : {}),
                     mode,
                     channelHint: channelRef.current.code,
                     wantReply: false,
@@ -956,11 +1017,15 @@ export function useIntercom({
       inboxMqtt.connect();
     }
 
+    let heartbeatCount = 0;
     const emitPresenceScan = (activeSweep: boolean) => {
+      const includeAvatar = activeSweep || heartbeatCount % 4 === 0;
+      const av = includeAvatar ? getCompactRadarAvatar() : undefined;
       const payload = JSON.stringify({
         type: 'PRESENCE',
         radarId: myRadarId,
         deviceName: deviceNameRef.current,
+        ...(av ? { avatarDataUrl: av } : {}),
         mode,
         channelHint: channelRef.current.code,
         wantReply: activeSweep,
@@ -982,6 +1047,7 @@ export function useIntercom({
     emitPresenceScan(true);
 
     const heartbeat = window.setInterval(() => {
+      heartbeatCount += 1;
       emitPresenceScan(false);
 
       // Prune peers unseen for > 35s
@@ -1010,10 +1076,15 @@ export function useIntercom({
 
   const rescanRadar = useCallback(() => {
     ensureOnlineRelayConnected();
+    if ('Notification' in window && Notification.permission === 'default') {
+      void Notification.requestPermission().catch(() => {});
+    }
+    const av = avatarRef.current && avatarRef.current.length <= 18_000 ? avatarRef.current : undefined;
     const payload = JSON.stringify({
       type: 'PRESENCE',
       radarId: myRadarId,
       deviceName: deviceNameRef.current,
+      ...(av ? { avatarDataUrl: av } : {}),
       mode,
       channelHint: channelRef.current.code,
       wantReply: true,
@@ -1035,6 +1106,7 @@ export function useIntercom({
           type: 'PRESENCE',
           radarId: myRadarId,
           deviceName: deviceNameRef.current,
+          ...(av ? { avatarDataUrl: av } : {}),
           mode,
           channelHint: channelRef.current.code,
           wantReply: true,
@@ -1064,10 +1136,14 @@ export function useIntercom({
       mode?: TransportMode;
     }) => {
       const targetChannel = target.channelCode || channelRef.current.code || 'TOWER-01';
-      const targetPass = target.passcode || channelRef.current.pass || '';
+      const targetPass = target.passcode || '';
       const targetMode = target.mode || mode;
+      if ('Notification' in window && Notification.permission === 'default') {
+        void Notification.requestPermission().catch(() => {});
+      }
 
       const ringId = `ring-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const av = avatarRef.current && avatarRef.current.length <= 18_000 ? avatarRef.current : undefined;
 
       // 1. Broadcast over Android LAN UDP if native
       try {
@@ -1078,6 +1154,7 @@ export function useIntercom({
             targetRadarId: target.radarId,
             fromRadarId: myRadarId,
             fromName: deviceNameRef.current,
+            ...(av ? { fromAvatar: av } : {}),
             channelCode: targetChannel,
             passcode: targetPass || undefined,
             mode: targetMode,
@@ -1113,7 +1190,7 @@ export function useIntercom({
                 id: ringId,
                 fromRadarId: myRadarId,
                 fromName: deviceNameRef.current,
-                fromAvatar: avatarRef.current,
+                ...(av ? { fromAvatar: av } : {}),
                 channelCode: targetChannel,
                 passcode: targetPass || undefined,
                 mode: targetMode,
@@ -3202,20 +3279,24 @@ export function useIntercom({
     [connect],
   );
 
-  const acceptCallInvite = useCallback(async () => {
+  const acceptCallInvite = useCallback(async (passcodeOverride?: string): Promise<{ joined: boolean; needsPasscode: boolean }> => {
     const invite = incomingCallInvite;
-    if (!invite) return;
-    setIncomingCallInvite(null);
+    if (!invite) return { joined: false, needsPasscode: false };
     const matchingTrusted = trustedContacts.find(
       (c) => c.channelCode === invite.channelCode || c.radarId === invite.fromRadarId,
     );
-    const passToUse = invite.passcode || matchingTrusted?.passcode || '';
+    const cleanOverride = passcodeOverride ? normalizePasscodeInput(passcodeOverride) : '';
+    const passToUse = cleanOverride || invite.passcode || matchingTrusted?.passcode || '';
     if (passToUse.length >= 4) {
-      await connect(invite.channelCode, passToUse, invite.mode);
-    } else {
-      setChannelCode(invite.channelCode);
-      setMode(invite.mode);
+      const ok = await connect(invite.channelCode, passToUse, invite.mode);
+      if (ok) {
+        setIncomingCallInvite(null);
+      }
+      return { joined: ok, needsPasscode: !ok };
     }
+    setChannelCode(invite.channelCode);
+    setMode(invite.mode);
+    return { joined: false, needsPasscode: true };
   }, [connect, incomingCallInvite, trustedContacts]);
 
   const dismissCallInvite = useCallback(() => {

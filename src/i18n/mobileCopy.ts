@@ -131,6 +131,17 @@ export interface MobileCopy {
   voxLabel: string;
   voxListening: string;
   voxSpeaking: string;
+  torchPatternUltraStrobe: string;
+  callAlertTitle: string;
+  callAlertToneGentle: string;
+  callAlertToneChime: string;
+  callAlertToneClassic: string;
+  callAlertToneSilent: string;
+  callAlertVolumeLabel: string;
+  callAlertVibrateLabel: string;
+  callAlertTestBtn: string;
+  radarSendAndPairBtn: string;
+  radarInviteNeedPass: string;
 }
 
 const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 'de', MobileCopy> = {
@@ -258,6 +269,17 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     voxLabel: 'تشخیص صدا',
     voxListening: 'تشخیص صدا فعال (گوش‌به‌زنگ)',
     voxSpeaking: 'ارسال خودکار صدا فعال',
+    torchPatternUltraStrobe: 'چشمک فوق‌سریع',
+    callAlertTitle: 'زنگ و هشدار درخواست تماس',
+    callAlertToneGentle: 'هشدار ملایم',
+    callAlertToneChime: 'نوای آرام',
+    callAlertToneClassic: 'زنگ گوشی',
+    callAlertToneSilent: 'بی‌صدا',
+    callAlertVolumeLabel: 'بلندی صدای زنگ',
+    callAlertVibrateLabel: 'لرزش هنگام درخواست تماس',
+    callAlertTestBtn: 'تست صدا',
+    radarSendAndPairBtn: 'درخواست تماس و اتصال',
+    radarInviteNeedPass: 'رمز اختصاصی را وارد کنید:',
   },
   en: {
     installBtn: 'Install Mobile App',
@@ -383,6 +405,17 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     voxLabel: 'Auto Voice',
     voxListening: 'VOX Listening (Speak to Talk)',
     voxSpeaking: 'Voice Detected · Sending',
+    torchPatternUltraStrobe: 'Ultra Flash',
+    callAlertTitle: 'Call Request Alert & Ringtone',
+    callAlertToneGentle: 'Gentle Ping',
+    callAlertToneChime: 'Calm Chime',
+    callAlertToneClassic: 'Phone Ring',
+    callAlertToneSilent: 'Silent',
+    callAlertVolumeLabel: 'Alert Volume',
+    callAlertVibrateLabel: 'Vibrate on Call Request',
+    callAlertTestBtn: 'Test Alert',
+    radarSendAndPairBtn: 'Pair & Send Call Request',
+    radarInviteNeedPass: 'Enter shared passcode:',
   },
   ar: {
     installBtn: 'تثبيت التطبيق على الجوال',
@@ -508,6 +541,17 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     voxLabel: 'صوت تلقائي',
     voxListening: 'استماع تلقائي (تحدث للإرسال)',
     voxSpeaking: 'تم رصد الصوت · إرسال',
+    torchPatternUltraStrobe: 'وميض فائق',
+    callAlertTitle: 'تنبيه ونغمة طلب المكالمة',
+    callAlertToneGentle: 'تنبيه هادئ',
+    callAlertToneChime: 'نغمة ناعمة',
+    callAlertToneClassic: 'رنين الهاتف',
+    callAlertToneSilent: 'صامت',
+    callAlertVolumeLabel: 'صوت التنبيه',
+    callAlertVibrateLabel: 'الاهتزاز عند الطلب',
+    callAlertTestBtn: 'تجربة الصوت',
+    radarSendAndPairBtn: 'اقتران وطلب مكالمة',
+    radarInviteNeedPass: 'أدخل رمز المرور المشترك:',
   },
   tr: {
     installBtn: 'Mobil Uygulamayı Yükle',
@@ -633,6 +677,17 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     voxLabel: 'Oto Ses (VOX)',
     voxListening: 'VOX Dinliyor (Konuşun)',
     voxSpeaking: 'Ses Algılandı · İletiliyor',
+    torchPatternUltraStrobe: 'Ultra Çakar',
+    callAlertTitle: 'Çağrı İsteği Uyarısı ve Zili',
+    callAlertToneGentle: 'Hafif Uyarı',
+    callAlertToneChime: 'Sakin Melodi',
+    callAlertToneClassic: 'Telefon Zili',
+    callAlertToneSilent: 'Sessiz',
+    callAlertVolumeLabel: 'Uyarı Ses Seviyesi',
+    callAlertVibrateLabel: 'Çağrı İsteğinde Titreşim',
+    callAlertTestBtn: 'Sesi Dene',
+    radarSendAndPairBtn: 'Eşleş ve Çağrı Gönder',
+    radarInviteNeedPass: 'Ortak parolayı girin:',
   },
   ru: {
     installBtn: 'Установить на телефон',
@@ -758,6 +813,17 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     voxLabel: 'Авто-голос',
     voxListening: 'VOX ожидание (говорите)',
     voxSpeaking: 'Голос активен · Передача',
+    torchPatternUltraStrobe: 'Сверхбыстрый',
+    callAlertTitle: 'Оповещение и мелодия вызова',
+    callAlertToneGentle: 'Мягкий звук',
+    callAlertToneChime: 'Спокойный тон',
+    callAlertToneClassic: 'Звонок',
+    callAlertToneSilent: 'Без звука',
+    callAlertVolumeLabel: 'Громкость сигнала',
+    callAlertVibrateLabel: 'Вибрация при вызове',
+    callAlertTestBtn: 'Проверить',
+    radarSendAndPairBtn: 'Связать и вызвать',
+    radarInviteNeedPass: 'Введите общий пароль:',
   },
   es: {
     installBtn: 'Instalar en el Móvil',
@@ -883,6 +949,17 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     voxLabel: 'Voz Auto',
     voxListening: 'VOX Escuchando (Hable)',
     voxSpeaking: 'Voz Detectada · Enviando',
+    torchPatternUltraStrobe: 'Ultra Estrobo',
+    callAlertTitle: 'Tono y Alerta de Llamada',
+    callAlertToneGentle: 'Aviso Suave',
+    callAlertToneChime: 'Melodía Suave',
+    callAlertToneClassic: 'Timbre Clásico',
+    callAlertToneSilent: 'Silencio',
+    callAlertVolumeLabel: 'Volumen de Alerta',
+    callAlertVibrateLabel: 'Vibrar al Recibir Solicitud',
+    callAlertTestBtn: 'Probar',
+    radarSendAndPairBtn: 'Vincular y Llamar',
+    radarInviteNeedPass: 'Ingresa la clave compartida:',
   },
   fr: {
     installBtn: 'Installer sur Mobile',
@@ -1008,6 +1085,17 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     voxLabel: 'Voix Auto',
     voxListening: 'VOX Écoute (Parlez)',
     voxSpeaking: 'Voix Détectée · Envoi',
+    torchPatternUltraStrobe: 'Ultra Flash',
+    callAlertTitle: 'Alerte et Sonnerie d’Appel',
+    callAlertToneGentle: 'Alerte Douce',
+    callAlertToneChime: 'Carillon Calme',
+    callAlertToneClassic: 'Sonnerie',
+    callAlertToneSilent: 'Silencieux',
+    callAlertVolumeLabel: 'Volume d’Alerte',
+    callAlertVibrateLabel: 'Vibrer sur Demande',
+    callAlertTestBtn: 'Tester',
+    radarSendAndPairBtn: 'Associer & Appeler',
+    radarInviteNeedPass: 'Entrez le code partagé :',
   },
   de: {
     installBtn: 'Mobil-App Installieren',
@@ -1133,6 +1221,17 @@ const BASE_MOBILE_COPY: Record<'fa' | 'en' | 'ar' | 'tr' | 'ru' | 'es' | 'fr' | 
     voxLabel: 'Auto-Stimme',
     voxListening: 'VOX Bereit (Sprechen)',
     voxSpeaking: 'Stimme Erkannt · Sendet',
+    torchPatternUltraStrobe: 'Ultra-Strobo',
+    callAlertTitle: 'Anruf-Hinweis & Klingelton',
+    callAlertToneGentle: 'Sanfter Ton',
+    callAlertToneChime: 'Ruhiger Klang',
+    callAlertToneClassic: 'Klingelton',
+    callAlertToneSilent: 'Stumm',
+    callAlertVolumeLabel: 'Hinweislautstärke',
+    callAlertVibrateLabel: 'Bei Anfrage vibrieren',
+    callAlertTestBtn: 'Testen',
+    radarSendAndPairBtn: 'Koppeln & Anrufen',
+    radarInviteNeedPass: 'Gemeinsames Passwort:',
   },
 };
 

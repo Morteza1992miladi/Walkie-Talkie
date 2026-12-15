@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  BellRing,
   Camera,
   Check,
   Clock,
@@ -8,6 +9,7 @@ import {
   LogOut,
   Monitor,
   Moon,
+  Play,
   Shield,
   Smartphone,
   Sun,
@@ -20,6 +22,7 @@ import type {
   AudioQuality,
   AudioSettings,
   AuthUser,
+  CallAlertTone,
   CameraSettings,
   LensMode,
   NetworkInfo,
@@ -33,6 +36,7 @@ import { QrCodeDisplay } from './QrCodeDisplay';
 import { PWAInstallButton } from './PWAInstallButton';
 import { getCustomServerUrl, resolveApiUrl, setCustomServerUrl } from '../utils/serverUrl';
 import { compressAvatarToDataUrl } from '../utils/imageCompress';
+import { playCallInviteRingtone } from '../utils/audioEngine';
 
 interface ConnectionSecurityPanelProps {
   t: TranslationDict;
@@ -440,6 +444,94 @@ export function ConnectionSecurityPanel({
             onChange={(e) => onUpdateAudioSettings({ speakerGain: Number(e.target.value) })}
             className="w-full accent-orange-600"
           />
+        </div>
+
+        {/* Incoming Call Alert & Ringtone Customization */}
+        <div className="pt-3 mt-1 border-t border-slate-100 dark:border-slate-800 flex flex-col gap-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <BellRing className="w-4 h-4 text-orange-600 shrink-0" />
+              <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                {mobileCopy.callAlertTitle}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                const tone = audioSettings.callAlertTone ?? 'gentle';
+                const vol = audioSettings.callAlertVolume ?? 0.35;
+                playCallInviteRingtone(tone, vol);
+                if (audioSettings.callAlertVibrate ?? true) {
+                  navigator.vibrate?.(tone === 'classic' ? [180, 90, 180] : [75]);
+                }
+              }}
+              className="min-h-[34px] px-2.5 py-1 rounded-lg bg-orange-50 dark:bg-orange-950/40 hover:bg-orange-100 dark:hover:bg-orange-900/50 text-orange-700 dark:text-orange-300 text-[11px] font-bold flex items-center gap-1 whitespace-nowrap shrink-0"
+            >
+              <Play className="w-3 h-3" />
+              <span>{mobileCopy.callAlertTestBtn}</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+            {(
+              [
+                ['gentle', mobileCopy.callAlertToneGentle],
+                ['chime', mobileCopy.callAlertToneChime],
+                ['classic', mobileCopy.callAlertToneClassic],
+                ['silent', mobileCopy.callAlertToneSilent],
+              ] as Array<[CallAlertTone, string]>
+            ).map(([toneKey, label]) => {
+              const active = (audioSettings.callAlertTone ?? 'gentle') === toneKey;
+              return (
+                <button
+                  key={toneKey}
+                  type="button"
+                  onClick={() => {
+                    onUpdateAudioSettings({ callAlertTone: toneKey });
+                    const vol = audioSettings.callAlertVolume ?? 0.35;
+                    playCallInviteRingtone(toneKey, vol);
+                  }}
+                  className={`min-h-[38px] px-2 rounded-xl text-[11px] font-bold transition-colors truncate ${
+                    active
+                      ? 'bg-orange-600 text-white'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200'
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex flex-col gap-1">
+            <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-400">
+              <span>{mobileCopy.callAlertVolumeLabel}</span>
+              <span className="font-mono font-bold text-orange-600 tabular-nums">
+                {Math.round((audioSettings.callAlertVolume ?? 0.35) * 100)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              step={5}
+              value={Math.round((audioSettings.callAlertVolume ?? 0.35) * 100)}
+              onChange={(e) => onUpdateAudioSettings({ callAlertVolume: Number(e.target.value) / 100 })}
+              className="w-full accent-orange-600"
+            />
+          </div>
+
+          <label className="min-h-[40px] flex items-center justify-between gap-3 cursor-pointer">
+            <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+              {mobileCopy.callAlertVibrateLabel}
+            </span>
+            <input
+              type="checkbox"
+              checked={audioSettings.callAlertVibrate ?? true}
+              onChange={(e) => onUpdateAudioSettings({ callAlertVibrate: e.target.checked })}
+              className="w-5 h-5 accent-orange-600 rounded cursor-pointer"
+            />
+          </label>
         </div>
       </section>
 

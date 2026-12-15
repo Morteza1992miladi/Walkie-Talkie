@@ -56,11 +56,33 @@ function getNativeCameraBridge() {
     window as unknown as {
       WaveLinkNative?: {
         getCameraLensMap?: () => string;
+        supportsTorchDimming?: () => boolean;
         setTorch?: (enabled: boolean) => boolean;
         setTorchStrength?: (percent: number) => boolean;
       };
     }
   ).WaveLinkNative;
+}
+
+export function isHardwareTorchDimmingSupported(track?: MediaStreamTrack | null): boolean {
+  try {
+    const native = getNativeCameraBridge();
+    if (native?.supportsTorchDimming) {
+      return Boolean(native.supportsTorchDimming());
+    }
+  } catch {
+    // ignore
+  }
+  if (track && track.readyState === 'live') {
+    const caps = (track.getCapabilities?.() ?? {}) as Record<string, unknown>;
+    const ts = caps.torchStrength as { max?: number } | number | boolean | undefined;
+    if (typeof ts === 'object' && ts !== null && typeof ts.max === 'number') {
+      return ts.max > 1;
+    }
+    if (typeof ts === 'number') return ts > 1;
+    if (ts === true) return true;
+  }
+  return false;
 }
 
 function getNativeCameraMap(): NativeCameraLensMap | null {
@@ -269,10 +291,11 @@ export async function setTrackTorch(
   enabled: boolean,
   brightnessPercent = 100,
 ): Promise<boolean> {
+  const clampedPct = Math.max(5, Math.min(100, Math.round(brightnessPercent)));
   try {
     const native = getNativeCameraBridge();
-    if (native?.setTorchStrength) {
-      const ok = Boolean(native.setTorchStrength(enabled ? Math.max(5, Math.min(100, Math.round(brightnessPercent))) : 0));
+    if (native?.setTorchStrength && (!enabled || native.supportsTorchDimming?.())) {
+      const ok = Boolean(native.setTorchStrength(enabled ? clampedPct : 0));
       if (ok) return true;
     } else if (native?.setTorch && !track) {
       const ok = Boolean(native.setTorch(enabled));
@@ -285,17 +308,33 @@ export async function setTrackTorch(
   if (track && track.readyState === 'live') {
     const caps = (track.getCapabilities?.() ?? {}) as Record<string, unknown>;
     if (caps.torch) {
+      const tsCaps = caps.torchStrength as { min?: number; max?: number } | undefined;
+      const strengthLevel =
+        tsCaps && typeof tsCaps.max === 'number' && tsCaps.max > 1
+          ? Math.max(1, Math.min(tsCaps.max, Math.round((clampedPct / 100) * tsCaps.max)))
+          : undefined;
+      const constraintObj: Record<string, unknown> =
+        enabled && strengthLevel !== undefined
+          ? { torch: true, torchStrength: strengthLevel }
+          : { torch: enabled };
       try {
         await track.applyConstraints({
-          advanced: [{ torch: enabled } as MediaTrackConstraintSet],
+          advanced: [constraintObj as MediaTrackConstraintSet],
         });
         return true;
       } catch {
         try {
-          await track.applyConstraints({ torch: enabled } as MediaTrackConstraints);
+          await track.applyConstraints({
+            advanced: [{ torch: enabled } as MediaTrackConstraintSet],
+          });
           return true;
         } catch {
-          // fall through to native
+          try {
+            await track.applyConstraints({ torch: enabled } as MediaTrackConstraints);
+            return true;
+          } catch {
+            // fall through to native
+          }
         }
       }
     }
@@ -350,7 +389,7 @@ export async function setStandaloneHardwareTorch(
   externalActiveTrack?: MediaStreamTrack | null,
 ): Promise<boolean> {
   const native = getNativeCameraBridge();
-  if (native?.setTorchStrength) {
+  if (native?.setTorchStrength && (!enabled || native.supportsTorchDimming?.())) {
     try {
       const ok = Boolean(
         native.setTorchStrength(enabled ? Math.max(5, Math.min(100, Math.round(brightnessPercent))) : 0),

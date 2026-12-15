@@ -38,6 +38,7 @@ import {
   WifiOff,
   Wind,
   X,
+  Zap,
   ZoomIn,
 } from 'lucide-react';
 import type {
@@ -71,6 +72,7 @@ import {
   estimateVideoBrightness,
   focusCameraAtPoint,
   getDesiredResolution,
+  isHardwareTorchDimmingSupported,
   releaseStandaloneTorch,
   setStandaloneHardwareTorch,
   setTrackTorch,
@@ -90,6 +92,10 @@ const TORCH_PATTERN_STEPS: Record<
   'continuous-blink': [
     { on: true, ms: 200 },
     { on: false, ms: 200 },
+  ],
+  'ultra-strobe': [
+    { on: true, ms: 32 },
+    { on: false, ms: 32 },
   ],
   'double-pause': [
     { on: true, ms: 180 },
@@ -534,17 +540,64 @@ export function RadioTransceiverPanel({
     let timerId: number | null = null;
     const activeTrack = torchActiveTrackRef.current;
 
-    if (torchManualHold) {
+    const sleep = (ms: number) =>
+      new Promise<void>((resolve) => {
+        timerId = window.setTimeout(resolve, Math.max(1, ms));
+      });
+
+    const runAdaptivePwmSteady = async () => {
       setTorchError(null);
       setTorchBeamLit(true);
-      void setStandaloneHardwareTorch(true, torchBrightness, activeTrack).then((ok) => {
-        if (!ok && !cancelled) {
-          setTorchBeamLit(false);
-          setTorchError(mobileCopy.torchUnsupportedHint);
+      const ok = await setStandaloneHardwareTorch(true, torchBrightness, torchActiveTrackRef.current);
+      if (cancelled) return;
+      if (!ok) {
+        if (!torchManualHold) setTorchActive(false);
+        setTorchBeamLit(false);
+        setTorchError(mobileCopy.torchUnsupportedHint);
+        return;
+      }
+
+      if (isHardwareTorchDimmingSupported(torchActiveTrackRef.current) || torchBrightness >= 96) {
+        return;
+      }
+
+      // Physical LED PWM duty-cycle dimmer for Android < 13 & boolean-only flash drivers
+      const ratio = Math.max(0.1, Math.min(1, torchBrightness / 100));
+      const duty = Math.max(0.08, Math.min(0.92, Math.pow(ratio, 1.35)));
+      const hasNative = Boolean(
+        (window as unknown as { WaveLinkNative?: { setTorch?: unknown } }).WaveLinkNative?.setTorch,
+      );
+      let cycleMs = hasNative ? 36 : 72;
+
+      while (!cancelled) {
+        const tOffStart = performance.now();
+        await setStandaloneHardwareTorch(false, 0, torchActiveTrackRef.current);
+        const offToggleCost = performance.now() - tOffStart;
+        if (cancelled) break;
+
+        if (!hasNative && offToggleCost > 16) {
+          cycleMs = Math.min(120, Math.max(cycleMs, Math.round(offToggleCost * 3.6)));
         }
-      });
+
+        const offDuration = Math.max(6, Math.round(cycleMs * (1 - duty)) - offToggleCost);
+        await sleep(offDuration);
+        if (cancelled) break;
+
+        const tOnStart = performance.now();
+        await setStandaloneHardwareTorch(true, torchBrightness, torchActiveTrackRef.current);
+        const onToggleCost = performance.now() - tOnStart;
+        if (cancelled) break;
+
+        const onDuration = Math.max(4, Math.round(cycleMs * duty) - onToggleCost);
+        await sleep(onDuration);
+      }
+    };
+
+    if (torchManualHold) {
+      void runAdaptivePwmSteady();
       return () => {
         cancelled = true;
+        if (timerId !== null) clearTimeout(timerId);
       };
     }
 
@@ -562,16 +615,10 @@ export function RadioTransceiverPanel({
 
     setTorchError(null);
     if (torchPattern === 'steady') {
-      setTorchBeamLit(true);
-      void setStandaloneHardwareTorch(true, torchBrightness, activeTrack).then((ok) => {
-        if (!ok && !cancelled) {
-          setTorchActive(false);
-          setTorchBeamLit(false);
-          setTorchError(mobileCopy.torchUnsupportedHint);
-        }
-      });
+      void runAdaptivePwmSteady();
       return () => {
         cancelled = true;
+        if (timerId !== null) clearTimeout(timerId);
       };
     }
 
@@ -581,6 +628,10 @@ export function RadioTransceiverPanel({
     const runStep = async () => {
       if (cancelled) return;
       const step = steps[stepIndex];
+      const hwDim = isHardwareTorchDimmingSupported(torchActiveTrackRef.current);
+      const ratio = Math.max(0.1, Math.min(1, torchBrightness / 100));
+      const duty = Math.max(0.12, Math.min(1, Math.pow(ratio, 1.35)));
+
       setTorchBeamLit(step.on);
       const ok = await setStandaloneHardwareTorch(step.on, torchBrightness, torchActiveTrackRef.current);
       if (cancelled) return;
@@ -590,10 +641,16 @@ export function RadioTransceiverPanel({
         setTorchError(mobileCopy.torchUnsupportedHint);
         return;
       }
+
+      let waitMs = step.ms;
+      if (step.on && !hwDim && torchBrightness < 96 && torchPattern !== 'ultra-strobe') {
+        // Modulate ON pulse duration when hardware analog torch level isn't supported
+        waitMs = Math.max(12, Math.round(step.ms * duty));
+      }
       stepIndex = (stepIndex + 1) % steps.length;
       timerId = window.setTimeout(() => {
         void runStep();
-      }, step.ms);
+      }, waitMs);
     };
 
     void runStep();
@@ -1534,7 +1591,10 @@ export function RadioTransceiverPanel({
                   }`}
                 >
                   <Users className="w-3.5 h-3.5 text-orange-500" />
-                  <span>{mobileCopy.internetOnlinePeersBtn}</span>
+                  <span>
+                    {mobileCopy.internetOnlinePeersBtn}
+                    {radarPeers.length > 0 ? ` (${radarPeers.length})` : ''}
+                  </span>
                 </button>
               </div>
             </form>
@@ -2659,7 +2719,13 @@ export function RadioTransceiverPanel({
               <div
                 className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 transition-all ${
                   torchBeamLit
-                    ? 'bg-amber-400 text-slate-950 shadow-md shadow-amber-400/40'
+                    ? `bg-amber-400 text-slate-950 shadow-md shadow-amber-400/50 ${
+                        torchBrightness >= 80
+                          ? 'opacity-100'
+                          : torchBrightness >= 50
+                            ? 'opacity-75'
+                            : 'opacity-45'
+                      }`
                     : 'bg-slate-800 text-amber-400'
                 }`}
               >
@@ -2671,6 +2737,28 @@ export function RadioTransceiverPanel({
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  triggerHaptic(18);
+                  setTorchError(null);
+                  if (torchActive && torchPattern === 'ultra-strobe') {
+                    setTorchActive(false);
+                  } else {
+                    setTorchPattern('ultra-strobe');
+                    setTorchActive(true);
+                  }
+                }}
+                aria-label={mobileCopy.torchPatternUltraStrobe}
+                title={mobileCopy.torchPatternUltraStrobe}
+                className={`min-h-[36px] min-w-[36px] px-2 rounded-xl flex items-center justify-center transition-all active:scale-95 shrink-0 ${
+                  torchActive && torchPattern === 'ultra-strobe'
+                    ? 'bg-amber-400 text-slate-950 ring-2 ring-amber-200 animate-pulse'
+                    : 'bg-slate-800 hover:bg-slate-700 text-amber-400 border border-slate-700'
+                }`}
+              >
+                <Zap className="w-4 h-4" />
+              </button>
               <button
                 type="button"
                 onPointerDown={() => {
@@ -2727,13 +2815,14 @@ export function RadioTransceiverPanel({
             </span>
           </div>
 
-          {/* 6 Signaling Patterns: Steady, Spaced Blink, Continuous Strobe, 2-Blink+Pause, 3-Blink+Pause, SOS */}
+          {/* Signaling Patterns: Steady, Spaced Blink, Fast Strobe, Ultra-Fast Strobe, 2-Blink, 3-Blink, SOS */}
           <div className="grid grid-cols-3 gap-1.5">
             {(
               [
                 ['steady', mobileCopy.torchPatternSteady],
                 ['slow-blink', mobileCopy.torchPatternSlow],
                 ['continuous-blink', mobileCopy.torchPatternContinuous],
+                ['ultra-strobe', mobileCopy.torchPatternUltraStrobe],
                 ['double-pause', mobileCopy.torchPatternDouble],
                 ['triple-pause', mobileCopy.torchPatternTriple],
                 ['sos', mobileCopy.torchPatternSos],
@@ -2751,6 +2840,8 @@ export function RadioTransceiverPanel({
                     setTorchActive(true);
                   }}
                   className={`min-h-[36px] px-2 py-1 rounded-xl text-[11px] font-bold transition-all active:scale-95 truncate ${
+                    patKey === 'sos' ? 'col-span-3' : ''
+                  } ${
                     selected && torchActive
                       ? 'bg-amber-400 text-slate-950 shadow-sm'
                       : selected

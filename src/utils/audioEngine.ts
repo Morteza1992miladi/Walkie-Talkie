@@ -1,4 +1,4 @@
-import type { AudioQuality } from '../types/intercom';
+import type { AudioQuality, CallAlertTone } from '../types/intercom';
 
 let sharedAudioCtx: AudioContext | null = null;
 let keepAliveOsc: OscillatorNode | null = null;
@@ -204,26 +204,80 @@ export function playSosAlertSound(): void {
   }
 }
 
-export function playCallInviteRingtone(): void {
+export function playCallInviteRingtone(
+  tone: CallAlertTone = 'gentle',
+  volume = 0.35,
+): void {
   try {
+    const vol = Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 0.35));
+    if (tone === 'silent' || vol <= 0.01) return;
+
     const ctx = getAudioContext();
     const now = ctx.currentTime;
-    const notes = [660, 880, 1046];
+
+    if (tone === 'gentle') {
+      // Soft, non-startling ordinary notification ping
+      const peak = 0.16 * vol;
+      const notes = [
+        { freq: 523.25, delay: 0, dur: 0.14 },
+        { freq: 659.25, delay: 0.11, dur: 0.18 },
+      ];
+      for (const n of notes) {
+        const start = now + n.delay;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(n.freq, start);
+        gain.gain.setValueAtTime(0.0001, start);
+        gain.gain.linearRampToValueAtTime(peak, start + 0.018);
+        gain.gain.exponentialRampToValueAtTime(0.0008, start + n.dur);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(start);
+        osc.stop(start + n.dur + 0.02);
+      }
+      return;
+    }
+
+    if (tone === 'chime') {
+      const peak = 0.22 * vol;
+      const notes = [587.33, 783.99, 987.77];
+      for (let i = 0; i < notes.length; i++) {
+        const start = now + i * 0.12;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(notes[i], start);
+        gain.gain.setValueAtTime(0.0001, start);
+        gain.gain.linearRampToValueAtTime(peak, start + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.0008, start + 0.22);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(start);
+        osc.stop(start + 0.24);
+      }
+      return;
+    }
+
+    // 'classic' ringtone: dual burst phone/radio alert
+    const peak = 0.3 * vol;
+    const notes = [660, 880, 1046, 660, 880, 1046];
     for (let i = 0; i < notes.length; i++) {
-      const start = now + i * 0.16;
+      const burstOffset = i >= 3 ? 0.12 : 0;
+      const start = now + i * 0.13 + burstOffset;
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = 'sine';
       osc.frequency.setValueAtTime(notes[i], start);
-      gain.gain.setValueAtTime(0.14, start);
-      gain.gain.exponentialRampToValueAtTime(0.001, start + 0.14);
+      gain.gain.setValueAtTime(peak, start);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + 0.11);
       osc.connect(gain);
       gain.connect(ctx.destination);
       osc.start(start);
-      osc.stop(start + 0.15);
+      osc.stop(start + 0.12);
     }
   } catch {
-    // Ignore
+    // Ignore audio context restriction
   }
 }
 

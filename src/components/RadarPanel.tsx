@@ -278,8 +278,10 @@ export function RadarPanel({
       return;
     }
     const targetMode = selectedPeer.source === 'lan-udp' ? 'hotspot' : selectedPeer.mode || mode;
+    const peerToRing = selectedPeer;
     const ok = await onConnect(ch, cleanPass, targetMode);
     if (ok) {
+      await handleSendRing(peerToRing.radarId, peerToRing.deviceName, ch, undefined, targetMode);
       setSelectedPeer(null);
     }
   };
@@ -298,6 +300,11 @@ export function RadarPanel({
           <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100 truncate">
             {mobileCopy.radarTitle}
           </h2>
+          {radarPeers.length > 0 ? (
+            <span className="font-mono text-xs font-bold text-emerald-600 dark:text-emerald-400 tabular-nums shrink-0">
+              ({radarPeers.length})
+            </span>
+          ) : null}
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
           <button
@@ -489,7 +496,7 @@ export function RadarPanel({
               type="submit"
               className="min-h-[42px] px-4 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs font-bold whitespace-nowrap"
             >
-              {mobileCopy.radarPairConnectBtn}
+              {mobileCopy.radarSendAndPairBtn}
             </button>
           </div>
 

@@ -277,12 +277,17 @@ jobs:
               return targets;
             }
 
+            private static final String GENTLE_RING_CHANNEL_ID = "wavelink_ring_gentle_v1";
+
             public static void ensureNotificationChannels(Context ctx) {
               if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 NotificationManager nm = ctx.getSystemService(NotificationManager.class);
                 if (nm == null) return;
                 NotificationChannel bg = new NotificationChannel(CHANNEL_ID, "WaveLink Background", NotificationManager.IMPORTANCE_LOW);
                 nm.createNotificationChannel(bg);
+                NotificationChannel gentle = new NotificationChannel(GENTLE_RING_CHANNEL_ID, "WaveLink Call Alerts (Gentle)", NotificationManager.IMPORTANCE_DEFAULT);
+                gentle.enableVibration(false);
+                nm.createNotificationChannel(gentle);
                 NotificationChannel ring = new NotificationChannel(RING_CHANNEL_ID, "WaveLink Call Requests", NotificationManager.IMPORTANCE_HIGH);
                 ring.enableVibration(true);
                 nm.createNotificationChannel(ring);
@@ -290,25 +295,36 @@ jobs:
             }
 
             public static void showCallRingNotification(Context ctx, String callerName, String channelCode) {
+              showCallRingNotification(ctx, callerName, channelCode, "gentle");
+            }
+
+            public static void showCallRingNotification(Context ctx, String callerName, String channelCode, String alertStyle) {
               ensureNotificationChannels(ctx);
               Intent openIntent = new Intent(ctx, MainActivity.class);
               openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
               int piFlags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? (PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT) : PendingIntent.FLAG_UPDATE_CURRENT;
               PendingIntent pi = PendingIntent.getActivity(ctx, 202, openIntent, piFlags);
 
-              Notification notif = new NotificationCompat.Builder(ctx, RING_CHANNEL_ID)
+              boolean isClassic = "classic".equals(alertStyle);
+              boolean isSilent = "silent".equals(alertStyle);
+              String chId = isClassic ? RING_CHANNEL_ID : GENTLE_RING_CHANNEL_ID;
+
+              NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, chId)
                 .setContentTitle("WaveLink · " + callerName)
                 .setContentText("Call Request: " + channelCode)
                 .setSmallIcon(android.R.drawable.ic_menu_call)
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
-                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setPriority(isClassic ? NotificationCompat.PRIORITY_HIGH : isSilent ? NotificationCompat.PRIORITY_LOW : NotificationCompat.PRIORITY_DEFAULT)
+                .setCategory(isClassic ? NotificationCompat.CATEGORY_CALL : NotificationCompat.CATEGORY_MESSAGE)
                 .setAutoCancel(true)
-                .setFullScreenIntent(pi, true)
-                .setContentIntent(pi)
-                .build();
+                .setSilent(isSilent)
+                .setContentIntent(pi);
+
+              if (isClassic) {
+                builder.setFullScreenIntent(pi, true);
+              }
 
               NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
-              if (nm != null) nm.notify(202, notif);
+              if (nm != null) nm.notify(202, builder.build());
             }
 
             public static void sendToLan(final String rawJson, final boolean activeSweep) {
@@ -788,7 +804,7 @@ jobs:
               getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
                 @Override
                 public void handleOnBackPressed() {
-                  if (KeepAliveService.isCallConnected) {
+                  if (KeepAliveService.isRunning || KeepAliveService.isCallConnected) {
                     moveTaskToBack(true);
                   } else {
                     setEnabled(false);
@@ -835,8 +851,11 @@ jobs:
               @JavascriptInterface
               public void stopBackgroundService() {
                 KeepAliveService.isCallConnected = false;
-                KeepAliveService.userStoppedExplicitly = true;
-                stopService(new Intent(MainActivity.this, KeepAliveService.class));
+                // Keep foreground radar standby alive so call requests still arrive when minimized
+                Intent i = new Intent(MainActivity.this, KeepAliveService.class);
+                i.putExtra("channel", "Radar Standby");
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(i);
+                else startService(i);
               }
 
               @JavascriptInterface
@@ -1038,6 +1057,25 @@ jobs:
               }
 
               @JavascriptInterface
+              public boolean supportsTorchDimming() {
+                try {
+                  if (Build.VERSION.SDK_INT < 33) return false;
+                  CameraManager cm = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
+                  if (cm == null) return false;
+                  for (String id : cm.getCameraIdList()) {
+                    CameraCharacteristics cc = cm.getCameraCharacteristics(id);
+                    Integer facing = cc.get(CameraCharacteristics.LENS_FACING);
+                    Boolean hasFlash = cc.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+                    if (facing != null && facing == CameraCharacteristics.LENS_FACING_BACK && hasFlash != null && hasFlash) {
+                      Integer maxLevel = cc.get(CameraCharacteristics.FLASH_INFO_STRENGTH_MAXIMUM_LEVEL);
+                      if (maxLevel != null && maxLevel > 1) return true;
+                    }
+                  }
+                } catch (Exception ignored) {}
+                return false;
+              }
+
+              @JavascriptInterface
               public boolean setTorch(boolean enabled) {
                 return setTorchStrength(enabled ? 100 : 0);
               }
@@ -1060,8 +1098,12 @@ jobs:
                         Integer maxLevel = cc.get(CameraCharacteristics.FLASH_INFO_STRENGTH_MAXIMUM_LEVEL);
                         if (maxLevel != null && maxLevel > 1) {
                           int clamped = Math.max(1, Math.min(maxLevel, (int) Math.round((Math.max(5, Math.min(100, percent)) / 100.0) * maxLevel)));
-                          cm.turnOnTorchWithStrengthLevel(id, clamped);
-                          return true;
+                          try {
+                            cm.turnOnTorchWithStrengthLevel(id, clamped);
+                            return true;
+                          } catch (Exception ignoredFallback) {
+                            // Some OEM HALs report maxLevel > 1 but fail turnOnTorchWithStrengthLevel
+                          }
                         }
                       }
                       cm.setTorchMode(id, true);
@@ -1074,7 +1116,12 @@ jobs:
 
               @JavascriptInterface
               public void showCallNotification(String callerName, String channelCode) {
-                KeepAliveService.showCallRingNotification(MainActivity.this, callerName, channelCode);
+                KeepAliveService.showCallRingNotification(MainActivity.this, callerName, channelCode, "gentle");
+              }
+
+              @JavascriptInterface
+              public void showCallNotificationWithStyle(String callerName, String channelCode, String alertStyle) {
+                KeepAliveService.showCallRingNotification(MainActivity.this, callerName, channelCode, alertStyle);
               }
 
               @JavascriptInterface
